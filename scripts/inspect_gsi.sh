@@ -59,11 +59,11 @@ else
   exit 1
 fi
 
-# Create 8GB sparse userdata.img formatted as ext4 (only consumes a few MB physically)
+# Create 2GB sparse userdata.img formatted as ext4 to avoid Windows NTFS extraction bloat
 USERDATA_IMG="$SYSIMG_OUT/userdata.img"
-echo "Creating 8GB sparse ext4 userdata.img..."
+echo "Creating 2GB sparse ext4 userdata.img..."
 rm -f "$USERDATA_IMG"
-truncate -s 8G "$USERDATA_IMG"
+truncate -s 2G "$USERDATA_IMG"
 mkfs.ext4 -F -L data "$USERDATA_IMG" >/dev/null
 PHYS_BLOCKS=$(stat -c%b "$USERDATA_IMG")
 VIRT_SIZE=$(stat -c%s "$USERDATA_IMG")

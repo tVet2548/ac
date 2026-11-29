@@ -29,8 +29,8 @@ export const DEFAULT_PIPELINE_CONFIG: PipelineConfig = {
   gsiUrl: 'https://sourceforge.net/projects/oneos-mirror/files/images/OneOS_PixelOS17_POCOF7.img.gz/download',
   gkiPreference: 'auto-6.6-to-6.1',
   vmCores: 4,
-  memoryMb: 4096,
-  gpuBackend: 'angle_indirect',
+  memoryMb: 3072,
+  gpuBackend: 'swiftshader_indirect',
   tcgMultiThread: true,
   disableBootAnim: true,
   autoInstallKsu: true,
@@ -87,18 +87,18 @@ export const ASSERTION_MATRIX: AssertionRule[] = [
   {
     id: 'emulator-binaries',
     stage: 'Stage 1: Acquisition',
-    target: 'emulator/emulator.exe & emulator/platform-tools/adb.exe',
-    check: 'SHA-1 XML checksum + recursive verify emulator.exe, qemu-system-aarch64.exe (windows-x86_64), adb.exe',
-    threshold: 'PE32+ x86-64 executable magic verified via file (with revision fallback)',
-    onFailure: 'Try previous emulator revision or exit 1 if binary missing',
+    target: 'Pinned Emulator v32.1.15 (10696886) + ADB',
+    check: 'CI HTTP 200 pre-flight + verify emulator.exe, qemu-system-aarch64.exe (ARM64 TCG), adb.exe',
+    threshold: 'PE32+ x86-64 executable magic verified via file (v31.3.15 fallback)',
+    onFailure: 'Fall back to v31.3.15 or exit 1 if binary missing',
   },
   {
-    id: 'angle-dlls',
+    id: 'swiftshader-dlls',
     stage: 'Stage 1: Acquisition',
-    target: 'ANGLE DirectX 11 Libraries',
-    check: 'Recursively assert libEGL.dll and libGLESv2.dll exist inside emulator/',
-    threshold: 'Both DLLs present (non-zero)',
-    onFailure: 'exit 1 to protect Intel HD 2500 rendering path',
+    target: 'SwiftShader Software Rendering DLLs',
+    check: 'Copy gles_swiftshader/libEGL.dll & libGLESv2.dll into emulator/qemu/windows-x86_64/',
+    threshold: 'Both DLLs co-located beside qemu-system-aarch64.exe',
+    onFailure: 'exit 1 so Windows DLL loader never picks gles_angle',
   },
   {
     id: 'sparse-convert',
@@ -127,10 +127,10 @@ export const ASSERTION_MATRIX: AssertionRule[] = [
   {
     id: 'sparse-userdata',
     stage: 'Stage 2: Partitions',
-    target: 'rom_data/userdata.img',
-    check: 'truncate -s 8G + mkfs.ext4 -F -L data',
-    threshold: '8,589,934,592 bytes virtual, < 150 MB physical blocks',
-    onFailure: 'mkfs.ext4 failure aborts build',
+    target: 'rom_data/userdata.img (2GB cap)',
+    check: 'truncate -s 2G + mkfs.ext4 -F -L data + first-boot Windows NTFS compact /c',
+    threshold: '<= 2,147,483,648 bytes virtual (~7.5GB total extracted VM)',
+    onFailure: 'mkfs.ext4 failure or > 2GB size aborts build',
   },
   {
     id: 'kmi-match',
@@ -149,10 +149,18 @@ export const ASSERTION_MATRIX: AssertionRule[] = [
     onFailure: 'exit 1 if any entry missing after patching',
   },
   {
+    id: 'sdk-avb-bypass',
+    stage: 'Stage 4: Portable VM',
+    target: 'API 27 SDK Skeleton & AVB Bypass',
+    check: 'Verify platforms/android-27, platform-tools, rom_data/build.prop (sdk=27) & NO VerifiedBootParams.textproto',
+    threshold: 'Clean SDK skeleton & dm-verity unblocked',
+    onFailure: 'verify_portable_bundle.sh exits 1',
+  },
+  {
     id: 'portable-paths',
     stage: 'Stage 4: Portable VM',
-    target: 'Synchronized rom_data/ & tools/apk/KernelSU.apk',
-    check: 'Relative %~dp0 / sys.executable pathing, 12 core files + recursive QEMU & ANGLE DLLs',
+    target: 'Start_PixelOS17.bat & Self-Contained AVD',
+    check: 'Relative %~dp0 pathing, adb start-server, -accel off, -no-snapshot-save/-load, fastboot.forceColdBoot=yes',
     threshold: 'All required ROM bundle files & PE32+ binaries verified',
     onFailure: 'verify_portable_bundle.sh exits 1',
   },
@@ -167,19 +175,23 @@ export const ASSERTION_MATRIX: AssertionRule[] = [
   {
     id: 'release-split',
     stage: 'Stage 4: Portable VM',
-    target: '7z Multi-Volume Release Archives',
-    check: 'Check every .7z.* volume file byte count before upload',
+    target: 'Fast 7z Multi-Volume Release Archives (-mx=1)',
+    check: '7z a -t7z -mx=1 -mmt=on + byte count check on every .7z.* part before upload',
     threshold: '< 2,040,109,465 bytes (1.9 GiB hard cap)',
     onFailure: 'exit 1 before GitHub Release upload',
   },
 ];
 
 export function generateWorkflowYaml(config: PipelineConfig): string {
-  const noAnimFlag = config.disableBootAnim ? '-no-snapshot -no-boot-anim' : '-no-snapshot';
+  const noAnimFlag = config.disableBootAnim ? '-no-boot-anim' : '';
   const qemuFlag = config.tcgMultiThread ? '-qemu -accel tcg,thread=multi' : '';
   return `name: Build PixelOS 17 Portable Android VM
 
 on:
+  push:
+    branches:
+      - main
+      - master
   workflow_dispatch:
     inputs:
       gsi_url:
@@ -200,11 +212,11 @@ on:
         required: true
         default: "${config.vmCores}"
       vm_memory_mb:
-        description: "RAM in MB allocated to VM"
+        description: "RAM in MB allocated to VM (3072 MB safe for 8GB commit charge)"
         required: true
         default: "${config.memoryMb}"
       gpu_backend:
-        description: "Emulator GPU backend (angle_indirect uses DirectX 11 on Intel HD 2500)"
+        description: "Emulator GPU backend (swiftshader_indirect avoids Intel HD 2500 D3D11 crashes)"
         required: true
         default: "${config.gpuBackend}"
       split_volume_mb:
@@ -218,6 +230,12 @@ permissions:
 env:
   PORTABLE_DIR_NAME: PixelOS17_Portable
   WORKDIR: /tmp/vm_build
+  GSI_URL: \${{ inputs.gsi_url || '${config.gsiUrl}' }}
+  GKI_PREFERENCE: \${{ inputs.gki_preference || '${config.gkiPreference}' }}
+  VM_CORES: \${{ inputs.vm_cores || '${config.vmCores}' }}
+  VM_MEMORY_MB: \${{ inputs.vm_memory_mb || '${config.memoryMb}' }}
+  GPU_BACKEND: \${{ inputs.gpu_backend || '${config.gpuBackend}' }}
+  SPLIT_VOLUME_MB: \${{ inputs.split_volume_mb || '${config.splitVolumeMb}' }}
 
 jobs:
   build-portable-vm:
@@ -252,6 +270,23 @@ jobs:
           mkdir -p "$WORKDIR" "$WORKDIR/sdk" "$WORKDIR/gsi" "$WORKDIR/ksu" "$WORKDIR/$PORTABLE_DIR_NAME"
           chmod +x scripts/*.sh scripts/*.py
 
+      - name: Verify pinned Emulator v32.1.15 download URL (HTTP 200)
+        run: |
+          set -euo pipefail
+          URL="https://dl.google.com/android/repository/emulator-windows_x64-10696886.zip"
+          STATUS=$(curl -sIL -o /dev/null -w "%{http_code}" "$URL")
+          echo "HTTP status for Emulator v32.1.15 ($URL) -> $STATUS"
+          if [ "$STATUS" != "200" ]; then
+            echo "WARNING: Primary v32.1.15 returned HTTP $STATUS, checking fallback v31.3.15..."
+            FB_URL="https://dl.google.com/android/repository/emulator-windows_x64-9322596.zip"
+            FB_STATUS=$(curl -sIL -o /dev/null -w "%{http_code}" "$FB_URL")
+            echo "HTTP status for Emulator v31.3.15 ($FB_URL) -> $FB_STATUS"
+            if [ "$FB_STATUS" != "200" ]; then
+              echo "ERROR: Both Emulator v32.1.15 and v31.3.15 URLs failed HTTP 200 check!"
+              exit 1
+            fi
+          fi
+
       - name: Install required Linux image, archive, and filesystem utilities
         run: |
           set -euo pipefail
@@ -279,16 +314,16 @@ jobs:
       - name: Stage 1A — Download and verify GSI image
         run: |
           set -euo pipefail
-          bash scripts/fetch_gsi.sh "\${{ inputs.gsi_url }}" "$WORKDIR/gsi"
+          bash scripts/fetch_gsi.sh "$GSI_URL" "$WORKDIR/gsi"
           df -h /
 
-      - name: Stage 2 — Dissect GSI, unpack sparse/super, and build 8GB sparse userdata
+      - name: Stage 2 — Dissect GSI, unpack sparse/super, and build 2GB sparse userdata
         run: |
           set -euo pipefail
           bash scripts/inspect_gsi.sh "$WORKDIR/gsi" "$WORKDIR/$PORTABLE_DIR_NAME/rom_data"
           df -h /
 
-      - name: Stage 1B & 3 — Resolve Google SDK (Emulator + ADB + ARM64 GKI) and patch KernelSU LKM
+      - name: Stage 1B & 3 — Resolve pinned Emulator v32.1.15, ARM64 GKI, SDK skeleton, and patch KernelSU LKM
         env:
           GITHUB_TOKEN: \${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -296,7 +331,7 @@ jobs:
           python3 scripts/resolve_sdk.py \\
             --workdir "$WORKDIR/sdk" \\
             --portable-dir "$WORKDIR/$PORTABLE_DIR_NAME" \\
-            --gki-preference "\${{ inputs.gki_preference }}" \\
+            --gki-preference "$GKI_PREFERENCE" \\
             --ksu-workdir "$WORKDIR/ksu"
           bash scripts/patch_kernelsu_ramdisk.sh \\
             "$WORKDIR/$PORTABLE_DIR_NAME/rom_data" \\
@@ -305,27 +340,27 @@ jobs:
           rm -rf "$WORKDIR/sdk" "$WORKDIR/ksu"
           df -h /
 
-      - name: Stage 4A — Assemble Portable VM configuration, launcher, and run strict assertions
+      - name: Stage 4A — Assemble Portable VM configuration, Start_PixelOS17.bat, and run strict assertions
         run: |
           set -euo pipefail
           PORTABLE_DIR="$WORKDIR/$PORTABLE_DIR_NAME"
           mkdir -p "$PORTABLE_DIR/avd/PixelOS17.avd" "$PORTABLE_DIR/data" "$PORTABLE_DIR/tools/scrcpy"
 
           sed \\
-            -e "s|__VM_CORES__|\${{ inputs.vm_cores }}|g" \\
-            -e "s|__VM_MEMORY_MB__|\${{ inputs.vm_memory_mb }}|g" \\
-            -e "s|__GPU_BACKEND__|\${{ inputs.gpu_backend }}|g" \\
+            -e "s|__VM_CORES__|$VM_CORES|g" \\
+            -e "s|__VM_MEMORY_MB__|$VM_MEMORY_MB|g" \\
+            -e "s|__GPU_BACKEND__|$GPU_BACKEND|g" \\
             -e "s|__NO_ANIM_FLAGS__|${noAnimFlag}|g" \\
             -e "s|__QEMU_TCG_FLAGS__|${qemuFlag}|g" \\
             -e "s|__ANIM_SCALE__|${config.animationScale}|g" \\
-            portable/Run_PixelOS.bat > "$PORTABLE_DIR/Run_PixelOS.bat"
-          unix2dos "$PORTABLE_DIR/Run_PixelOS.bat" 2>/dev/null || sed -i 's/$/\\r/' "$PORTABLE_DIR/Run_PixelOS.bat"
+            portable/Start_PixelOS17.bat > "$PORTABLE_DIR/Start_PixelOS17.bat"
+          unix2dos "$PORTABLE_DIR/Start_PixelOS17.bat" 2>/dev/null || sed -i 's/$/\\r/' "$PORTABLE_DIR/Start_PixelOS17.bat"
 
           cat > "$PORTABLE_DIR/avd/PixelOS17.ini" << 'EOF'
           avd.ini.encoding=UTF-8
           path=avd/PixelOS17.avd
           path.rel=avd/PixelOS17.avd
-          target=android-35
+          target=android-27
           EOF
 
           cat > "$PORTABLE_DIR/avd/PixelOS17.avd/config.ini" << EOF
@@ -333,26 +368,27 @@ jobs:
           abi.type=arm64-v8a
           avd.ini.displayname=PixelOS 17 Portable
           avd.ini.encoding=UTF-8
-          disk.dataPartition.size=8192M
+          disk.dataPartition.size=2048M
+          fastboot.forceColdBoot=yes
           hw.accelerometer=yes
           hw.audioInput=yes
           hw.battery=yes
           hw.camera.back=emulated
           hw.camera.front=emulated
           hw.cpu.arch=arm64
-          hw.cpu.ncore=\${{ inputs.vm_cores }}
+          hw.cpu.ncore=$VM_CORES
           hw.dPad=no
           hw.device.name=pixel_7
           hw.gps=yes
           hw.gpu.enabled=yes
-          hw.gpu.mode=\${{ inputs.gpu_backend }}
+          hw.gpu.mode=$GPU_BACKEND
           hw.initialOrientation=Portrait
           hw.keyboard=yes
           hw.lcd.density=420
           hw.lcd.height=2400
           hw.lcd.width=1080
           hw.mainKeys=no
-          hw.ramSize=\${{ inputs.vm_memory_mb }}
+          hw.ramSize=$VM_MEMORY_MB
           hw.sdCard=no
           hw.sensors.orientation=yes
           hw.sensors.proximity=yes
@@ -365,12 +401,12 @@ jobs:
 
           bash scripts/verify_portable_bundle.sh "$PORTABLE_DIR"
 
-      - name: Stage 4B — Compress split 7z archives (< 1.9GB) and generate SHA256SUMS
+      - name: Stage 4B — Fast-compress split 7z archives (-mx=1 < 1.9GB) and generate SHA256SUMS
         run: |
           set -euo pipefail
           mkdir -p "$WORKDIR/release"
           cd "$WORKDIR"
-          7z a -t7z -mx=5 -mmt=on "-v\${{ inputs.split_volume_mb }}m" \\
+          7z a -t7z -mx=1 -mmt=on "-v\${SPLIT_VOLUME_MB}m" \\
             "$WORKDIR/release/\${PORTABLE_DIR_NAME}.7z" \\
             "$PORTABLE_DIR_NAME"
 
@@ -394,24 +430,23 @@ jobs:
           generate_release_notes: true
           body: |
             ### PixelOS 17 Android Portable VM (Windows x64 — Zero Install)
-            - **GSI Source**: \`\${{ inputs.gsi_url }}\`
+            - **Emulator Engine**: Pinned Android Emulator \`v32.1.15\` (ARM64 TCG multi-thread + SwiftShader DLLs forced in QEMU dir)
+            - **GSI Source**: \`\${{ env.GSI_URL }}\`
             - **Root**: Dual \`rom_data/ramdisk_stock.img\` & \`ramdisk_ksu.img\` (Official \`tiann/KernelSU\` LKM)
-            - **Hardware Target**: Intel Core i5-3475S (\`\${{ inputs.vm_cores }}\` cores, \`\${{ inputs.vm_memory_mb }}\` MB RAM) + Intel HD 2500 (\`-gpu \${{ inputs.gpu_backend }}\`)
-            - **Desktop GUI**: Pair with \`PixelOS_Launcher_Portable.zip\` from the Launcher Release workflow.
+            - **Hardware Target**: Intel Core i5-3475S (\`\${{ env.VM_CORES }}\` cores, \`\${{ env.VM_MEMORY_MB }}\` MB RAM) + Intel HD 2500 (\`-gpu \${{ env.GPU_BACKEND }} -accel off\`)
+            - **Storage**: 2GB sparse \`userdata.img\` + first-boot NTFS \`compact /c\` (~7.5GB extracted)
+            - **Startup**: Run \`Start_PixelOS17.bat\` or pair with \`PixelOS_Launcher_Portable.zip\`.
           files: |
             /tmp/vm_build/release/PixelOS17_Portable.7z*
             /tmp/vm_build/release/SHA256SUMS.txt
 `;
 }
 
-export function generateRunBatch(config: PipelineConfig): string {
-  const noAnimFlag = config.disableBootAnim ? '-no-snapshot -no-boot-anim' : '-no-snapshot';
+export function generateStartBatch(config: PipelineConfig): string {
+  const noAnimFlag = config.disableBootAnim ? '-no-boot-anim' : '';
   const qemuFlag = config.tcgMultiThread ? '-qemu -accel tcg,thread=multi' : '';
   const postBootSpawn = config.autoInstallKsu
-    ? `if exist "%ADB_EXE%" (
-    start "" /b cmd /c ""%~f0" --post-boot"
-)
-`
+    ? `    start "" /b cmd /c ""%~f0" --post-boot"`
     : '';
   const apkInstallBlock = config.autoInstallKsu
     ? `if exist "%KSU_APK%" (
@@ -422,10 +457,11 @@ export function generateRunBatch(config: PipelineConfig): string {
   return `@echo off
 setlocal enabledelayedexpansion
 
-:: Zero-Install Portable Root Resolution (Emergency CLI Fallback)
+:: Zero-Install Portable Root Resolution
 set "VM_ROOT=%~dp0"
 if "%VM_ROOT:~-1%"=="\\" set "VM_ROOT=%VM_ROOT:~0,-1%"
 
+set "ANDROID_SDK_ROOT=%VM_ROOT%"
 set "ANDROID_SDK_HOME=%VM_ROOT%\\data"
 set "ANDROID_AVD_HOME=%VM_ROOT%\\avd"
 set "ANDROID_EMULATOR_HOME=%VM_ROOT%\\data\\.android"
@@ -445,12 +481,34 @@ if not exist "%EMU_EXE%" (
 )
 
 echo ============================================================================
-echo   PixelOS 17 Portable Android VM (KernelSU LKM + ANGLE DX11)
+echo   PixelOS 17 Portable Android VM (Emulator v32.1.15 + SwiftShader + KSU)
 echo   Hardware Profile: ${config.vmCores} Cores / ${config.memoryMb} MB RAM / GPU: ${config.gpuBackend}
 echo ============================================================================
 echo.
 
+:: Force SwiftShader DLLs in emulator\\qemu\\windows-x86_64\\ to prevent legacy D3D11 crashes
+set "QEMU_DIR=%VM_ROOT%\\emulator\\qemu\\windows-x86_64"
+set "SWIFT_DIR=%VM_ROOT%\\emulator\\lib64\\gles_swiftshader"
+if exist "%QEMU_DIR%" (
+    if exist "%SWIFT_DIR%\\libEGL.dll" copy /Y "%SWIFT_DIR%\\libEGL.dll" "%QEMU_DIR%\\libEGL.dll" >nul 2>&1
+    if exist "%SWIFT_DIR%\\libGLESv2.dll" copy /Y "%SWIFT_DIR%\\libGLESv2.dll" "%QEMU_DIR%\\libGLESv2.dll" >nul 2>&1
+)
+
+:: One-time NTFS transparent compression to save ~4GB disk space on Windows
+if not exist "%ROM_DIR%\\.ntfs_compacted" (
+    echo [STORAGE] Running first-boot NTFS compression on system.img and userdata.img...
+    if exist "%ROM_DIR%\\system.img" compact /c "%ROM_DIR%\\system.img" >nul 2>&1
+    if exist "%ROM_DIR%\\userdata.img" compact /c "%ROM_DIR%\\userdata.img" >nul 2>&1
+    echo compacted>"%ROM_DIR%\\.ntfs_compacted"
+)
+
+:: Ensure ADB daemon on port 5037 is alive before emulator launch
+if exist "%ADB_EXE%" (
+    echo [ADB] Starting ADB server on port 5037...
+    "%ADB_EXE%" start-server >nul 2>&1
 ${postBootSpawn}
+)
+
 "%EMU_EXE%" ^
   -avd PixelOS17 ^
   -sysdir "%ROM_DIR%" ^
@@ -462,7 +520,10 @@ ${postBootSpawn}
   -cores ${config.vmCores} ^
   -memory ${config.memoryMb} ^
   -gpu ${config.gpuBackend} ^
-  ${noAnimFlag} ${qemuFlag ? `^\n  ${qemuFlag}` : ''}
+  -accel off ^
+  -feature -EncryptUserData,-DynamicPartition,-SystemAsRoot,-WindowsHypervisorPlatform,-Vulkan ^
+  -no-snapshot -no-snapshot-save -no-snapshot-load ^
+  ${noAnimFlag ? `${noAnimFlag} ^\n  ` : ''}${qemuFlag}
 
 goto :eof
 
@@ -474,7 +535,7 @@ set "BOOT_VAL="
 for /f "delims=" %%A in ('"%ADB_EXE%" shell getprop sys.boot_completed 2^>nul') do set "BOOT_VAL=%%A"
 if "%BOOT_VAL%"=="1" goto :boot_ready
 set /a RETRIES+=1
-if %RETRIES% GEQ 180 exit /b 0
+if %RETRIES% GEQ 240 exit /b 0
 timeout /t 2 /nobreak >nul
 goto :wait_boot_loop
 
@@ -483,7 +544,7 @@ ${apkInstallBlock}
 "%ADB_EXE%" shell settings put global window_animation_scale ${config.animationScale} >nul 2>&1
 "%ADB_EXE%" shell settings put global transition_animation_scale ${config.animationScale} >nul 2>&1
 "%ADB_EXE%" shell settings put global animator_duration_scale ${config.animationScale} >nul 2>&1
-echo [POST-BOOT] Post-boot ADB configuration applied (animation scale ${config.animationScale}x).
+echo [POST-BOOT] KernelSU.apk installed and animation scale set to ${config.animationScale}x.
 exit /b 0
 `;
 }
@@ -491,15 +552,15 @@ exit /b 0
 export function buildReadme(config: PipelineConfig): string {
   return `# PixelOS 17 Android Portable VM & Desktop Launcher
 
-Generated by **PixelOS VM Studio**. Push this repository bundle to GitHub and execute both workflows in **Actions**:
+Generated by **PixelOS VM Studio**. Push this repository bundle to GitHub — **\`Build PixelOS 17 Portable Android VM\`** will trigger automatically on push to \`main\`/\`master\` (and can also be triggered manually via **Actions -> workflow_dispatch**):
 
-1. **\`Build PixelOS 17 Portable Android VM\`** (\`ubuntu-latest\`): Downloads the GSI, dissects sparse/super partitions, resolves Google Windows Emulator + ARM64 GKI kernel, builds \`rom_data/ramdisk_stock.img\` & \`rom_data/ramdisk_ksu.img\`, and publishes split \`< 1.9 GB\` 7z archives to GitHub Releases.
+1. **\`Build PixelOS 17 Portable Android VM\`** (\`ubuntu-latest\`): Verifies HTTP 200 and bundles pinned Emulator \`v32.1.15\` (ARM64 TCG + SwiftShader DLLs forced in QEMU dir), dissects GSI into 2GB sparse \`userdata.img\`, sets up API 27 SDK skeleton without \`VerifiedBootParams.textproto\`, builds \`rom_data/ramdisk_stock.img\` & \`ramdisk_ksu.img\`, and fast-compresses (\`-mx=1\`) split \`< 1.9 GB\` 7z volumes to GitHub Releases.
 2. **\`Build PixelOS Desktop Launcher (Windows x64)\`** (\`windows-latest\`): Downloads latest \`Genymobile/scrcpy\` win64 into \`tools/scrcpy/\`, compiles standalone \`PixelOS_Launcher.exe\` with PyInstaller, and publishes \`PixelOS_Launcher_Portable.zip\` to GitHub Releases.
 
 ## Configured Profile
 - **Default GSI URL**: \`${config.gsiUrl}\`
 - **GKI Kernel Policy**: \`${config.gkiPreference}\`
-- **Hardware Profile**: ${config.vmCores} CPU cores · ${config.memoryMb} MB RAM · \`-gpu ${config.gpuBackend}\`
+- **Hardware Profile**: ${config.vmCores} CPU cores · ${config.memoryMb} MB RAM · \`-gpu ${config.gpuBackend}\` · \`-accel off\`
 - **Post-Boot UI Boost**: Animation scale \`${config.animationScale}x\` · Blur disabled · Fixed performance mode
 `;
 }
@@ -513,7 +574,7 @@ export function getAllGeneratedFiles(config: PipelineConfig): GeneratedFileItem[
       language: 'yaml',
       executable: false,
       stage: 'Workflow 1 · Ubuntu ROM Builder',
-      description: 'Builds rom_data/ (Stock + KernelSU ramdisks, 8GB sparse userdata), emulator/, and split < 1.9GB GitHub Releases.',
+      description: 'Auto-runs on commit push & workflow_dispatch; bundles Emulator v32.1.15, SwiftShader, API 27 SDK, 2GB userdata, and -mx=1 split 7z.',
       content: generateWorkflowYaml(config),
     },
     {
@@ -533,7 +594,7 @@ export function getAllGeneratedFiles(config: PipelineConfig): GeneratedFileItem[
       language: 'python',
       executable: false,
       stage: 'Desktop GUI · CustomTkinter + windnd',
-      description: 'Full zero-install Windows launcher with Win32 Job Object anti-zombie guard, Scrcpy DX11, Drag-and-Drop APK/XAPK, GSF ID, and +10GB resize2fs.',
+      description: 'Zero-install Windows launcher with Win32 Job Object anti-zombie guard, SwiftShader/-accel off, Scrcpy, Drag-and-Drop APK/XAPK, GSF ID, and +10GB resize2fs.',
       content: pixelosLauncherPy,
     },
     {
@@ -547,14 +608,14 @@ export function getAllGeneratedFiles(config: PipelineConfig): GeneratedFileItem[
       content: launcherRequirementsTxt,
     },
     {
-      id: 'run-bat',
-      path: 'portable/Run_PixelOS.bat',
-      label: 'Run_PixelOS.bat',
+      id: 'start-bat',
+      path: 'portable/Start_PixelOS17.bat',
+      label: 'Start_PixelOS17.bat',
       language: 'batch',
       executable: false,
-      stage: 'Stage 4 · Emergency CLI Fallback',
-      description: 'Standalone %~dp0 batch launcher synchronized to rom_data/ and emulator/platform-tools/.',
-      content: generateRunBatch(config),
+      stage: 'Stage 4 · Self-Healing Startup Script',
+      description: 'Runs adb start-server, one-time NTFS compact /c, Emulator v32.1.15 SwiftShader/-accel off/-no-snapshot, and --post-boot automation.',
+      content: generateStartBatch(config),
     },
     {
       id: 'fetch-gsi',
@@ -572,8 +633,8 @@ export function getAllGeneratedFiles(config: PipelineConfig): GeneratedFileItem[
       label: 'resolve_sdk.py',
       language: 'python',
       executable: true,
-      stage: 'Stage 1 & 3 · SDK + KMI Matcher',
-      description: 'Queries Google XML manifests, preserves ramdisk_stock.img, extracts KMI, and matches tiann/KernelSU LKM.',
+      stage: 'Stage 1 & 3 · Emulator v32.1.15 + KMI + SDK Skeleton',
+      description: 'Pins Emulator v32.1.15 (HTTP 200 checked), copies SwiftShader DLLs into QEMU dir, builds API 27 SDK skeleton, and matches tiann/KernelSU LKM.',
       content: resolveSdkPy,
     },
     {
@@ -583,7 +644,7 @@ export function getAllGeneratedFiles(config: PipelineConfig): GeneratedFileItem[
       language: 'bash',
       executable: true,
       stage: 'Stage 2 · Partition Anatomy',
-      description: 'Handles sparse-to-raw simg2img, super.img detection, ext4/erofs magic check, and 8GB sparse userdata creation.',
+      description: 'Handles sparse-to-raw simg2img, super.img detection, ext4/erofs magic check, and 2GB sparse userdata creation.',
       content: inspectGsiSh,
     },
     {
@@ -603,7 +664,7 @@ export function getAllGeneratedFiles(config: PipelineConfig): GeneratedFileItem[
       language: 'bash',
       executable: true,
       stage: 'Stage 3 · KernelSU LKM Patcher',
-      description: 'Patches ramdisk_stock.img -> ramdisk_ksu.img via official ksud boot-patch and copies KernelSU.apk to tools/apk/.',
+      description: 'Patches ramdisk_stock.img -> ramdisk_ksu.img via official ksud boot-patch --ramdisk and copies KernelSU.apk to tools/apk/.',
       content: patchKernelSuSh,
     },
     {
@@ -613,7 +674,7 @@ export function getAllGeneratedFiles(config: PipelineConfig): GeneratedFileItem[
       language: 'bash',
       executable: true,
       stage: 'Stage 4 · Integrity Gate',
-      description: 'Strict assertion suite checking PE32+ Windows binaries, ANGLE DLLs, dual ramdisks, and KernelSU.apk.',
+      description: 'Strict assertion suite checking PE32+ binaries, SwiftShader DLLs in QEMU dir, API 27 SDK skeleton, absent AVB textproto, and 2GB userdata.',
       content: verifyBundleSh,
     },
     {

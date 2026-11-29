@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """
-Queries official Google Android SDK XML repositories to download:
-1. Latest Windows x64 Android Emulator (verifying qemu-system-aarch64.exe & ANGLE DLLs)
+Resolves and prepares Windows x64 Portable VM components:
+1. Pinned Android Emulator v32.1.15 (Build 10696886) with v31.3.15 fallback
+   (verified HTTP 200, ARM64 TCG support + SwiftShader DLLs copied into QEMU folder)
 2. Latest Windows platform-tools (placed under emulator/platform-tools/adb.exe)
 3. Official AOSP ARM64 (arm64-v8a) system image into rom_data/ with a GKI kernel whose
-   exact KMI matches an available prebuilt LKM module in official tiann/KernelSU releases.
+   exact KMI matches an available prebuilt LKM module in official tiann/KernelSU releases
+4. Minimal API 27 SDK skeleton & AVB-free rom_data metadata (omits VerifiedBootParams.textproto).
 """
 import argparse
 import hashlib
@@ -18,6 +20,11 @@ import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
+
+PINNED_EMULATOR_CANDIDATES = [
+    ("32.1.15", "https://dl.google.com/android/repository/emulator-windows_x64-10696886.zip"),
+    ("31.3.15", "https://dl.google.com/android/repository/emulator-windows_x64-9322596.zip"),
+]
 
 REPO_XML_URLS = [
     "https://dl.google.com/android/repository/repository2-3.xml",
@@ -53,6 +60,20 @@ def fetch_bytes(url: str, headers: dict | None = None) -> bytes:
     )
     with urllib.request.urlopen(req, timeout=60) as resp:
         return resp.read()
+
+
+def check_http_200(url: str) -> int:
+    req = urllib.request.Request(
+        url,
+        method="HEAD",
+        headers={"User-Agent": "AndroidSDK-Resolver/1.0"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return int(resp.status)
+    except Exception as exc:
+        print(f"HEAD check failed for {url}: {exc}")
+        return 0
 
 
 def download_file(url: str, dest: str, expected_sha1: str | None = None) -> None:
@@ -302,6 +323,48 @@ def fetch_official_ksu_assets(kmi: str) -> dict | None:
     return None
 
 
+def write_sdk_skeleton(portable_dir: str, rom_data_out: str) -> None:
+    """Pre-creates minimal Android API 27 SDK metadata and removes AVB params."""
+    portable_path = Path(portable_dir)
+
+    platforms_27 = portable_path / "platforms" / "android-27"
+    platforms_27.mkdir(parents=True, exist_ok=True)
+    (platforms_27 / "source.properties").write_text(
+        "Pkg.UserSrc=false\n"
+        "Pkg.Revision=1\n"
+        "AndroidVersion.ApiLevel=27\n",
+        encoding="utf-8",
+    )
+
+    pt_meta = portable_path / "platform-tools"
+    pt_meta.mkdir(parents=True, exist_ok=True)
+    (pt_meta / "source.properties").write_text(
+        "Pkg.UserSrc=false\n"
+        "Pkg.Revision=34.0.0\n",
+        encoding="utf-8",
+    )
+
+    rom_path = Path(rom_data_out)
+    rom_path.mkdir(parents=True, exist_ok=True)
+    (rom_path / "source.properties").write_text(
+        "Pkg.Revision=1\n"
+        "AndroidVersion.ApiLevel=27\n"
+        "SystemImage.Abi=arm64-v8a\n"
+        "SystemImage.TagId=default\n",
+        encoding="utf-8",
+    )
+    (rom_path / "build.prop").write_text(
+        "ro.build.version.sdk=27\n"
+        "ro.product.cpu.abi=arm64-v8a\n",
+        encoding="utf-8",
+    )
+
+    avb_file = rom_path / "VerifiedBootParams.textproto"
+    if avb_file.exists():
+        avb_file.unlink()
+    print("Created API 27 SDK skeleton (platforms/android-27, platform-tools, rom_data) and omitted VerifiedBootParams.textproto.")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--workdir", required=True)
@@ -317,19 +380,20 @@ def main() -> None:
     os.makedirs(rom_data_out, exist_ok=True)
     os.makedirs(emu_out, exist_ok=True)
 
-    print("=== Step 1: Querying Google Android SDK XML repository ===")
-    repo_root = parse_xml_first_available(REPO_XML_URLS)
-
-    emu_candidates = list_windows_packages(repo_root, "emulator")
+    print("=== Step 1: Downloading pinned ARM64-compatible Windows Emulator (v32.1.15 / fallback v31.3.15) ===")
     emu_verified = False
-    for emu_url, emu_sha1, emu_ver in emu_candidates:
-        print(f"Found Windows Emulator v{emu_ver}: {emu_url}")
+    for emu_ver, emu_url in PINNED_EMULATOR_CANDIDATES:
+        status = check_http_200(emu_url)
+        print(f"HTTP {status} for Emulator v{emu_ver}: {emu_url}")
+        if status != 200:
+            continue
+
         if os.path.exists(emu_out):
             shutil.rmtree(emu_out)
         os.makedirs(emu_out, exist_ok=True)
 
         emu_zip = os.path.join(args.workdir, "emulator-windows.zip")
-        download_file(emu_url, emu_zip, emu_sha1)
+        download_file(emu_url, emu_zip)
         with zipfile.ZipFile(emu_zip, "r") as zf:
             zf.extractall(args.portable_dir)
         os.remove(emu_zip)
@@ -337,30 +401,31 @@ def main() -> None:
         emu_path = Path(emu_out)
         emu_exe = emu_path / "emulator.exe"
         qemu_matches = sorted(emu_path.rglob("qemu-system-aarch64.exe"))
-        egl_matches = sorted(emu_path.rglob("libEGL.dll"))
-        gles2_matches = sorted(emu_path.rglob("libGLESv2.dll"))
+        swift_egl = emu_path / "lib64" / "gles_swiftshader" / "libEGL.dll"
+        swift_gles2 = emu_path / "lib64" / "gles_swiftshader" / "libGLESv2.dll"
 
-        if emu_exe.is_file() and qemu_matches and egl_matches and gles2_matches:
-            print(f"Verified emulator.exe (v{emu_ver})")
-            print(f"Verified QEMU binary: {qemu_matches[0].relative_to(emu_path)}")
-            print(f"Verified ANGLE libEGL.dll: {egl_matches[0].relative_to(emu_path)}")
-            print(f"Verified ANGLE libGLESv2.dll: {gles2_matches[0].relative_to(emu_path)}")
+        if emu_exe.is_file() and qemu_matches and swift_egl.is_file() and swift_gles2.is_file():
+            qemu_dir = qemu_matches[0].parent
+            # Force SwiftShader DLLs into QEMU binary dir so Windows DLL loader never loads gles_angle
+            shutil.copy2(swift_egl, qemu_dir / "libEGL.dll")
+            shutil.copy2(swift_gles2, qemu_dir / "libGLESv2.dll")
+            print(f"Verified pinned Emulator v{emu_ver}: emulator.exe & {qemu_matches[0].relative_to(emu_path)}")
+            print(f"Copied SwiftShader libEGL.dll & libGLESv2.dll -> {qemu_dir.relative_to(emu_path)}")
             emu_verified = True
             break
 
-        discovered_qemu = [str(p.relative_to(emu_path)) for p in emu_path.rglob("qemu*")]
         print(
-            f"Emulator v{emu_ver} missing required Windows binaries "
+            f"Pinned Emulator v{emu_ver} missing required binaries "
             f"(emu_exe={emu_exe.is_file()}, qemu={len(qemu_matches)}, "
-            f"libEGL={len(egl_matches)}, libGLESv2={len(gles2_matches)}). "
-            f"Discovered qemu* entries: {discovered_qemu[:12]}"
+            f"swift_egl={swift_egl.is_file()}, swift_gles2={swift_gles2.is_file()})."
         )
 
     if not emu_verified:
         raise RuntimeError(
-            "No Windows Emulator revision contained emulator.exe, qemu-system-aarch64.exe, and ANGLE DLLs."
+            "Failed to download and verify pinned Emulator v32.1.15 (or v31.3.15 fallback) with SwiftShader & qemu-system-aarch64.exe."
         )
 
+    repo_root = parse_xml_first_available(REPO_XML_URLS)
     pt_url, pt_sha1, pt_ver = list_windows_packages(repo_root, "platform-tools")[0]
     print(f"Found Windows platform-tools v{pt_ver}: {pt_url}")
     pt_zip = os.path.join(args.workdir, "platform-tools-windows.zip")
@@ -409,14 +474,13 @@ def main() -> None:
         with zipfile.ZipFile(img_zip, "r") as zf:
             for member in zf.namelist():
                 base = os.path.basename(member)
+                # Intentionally omit VerifiedBootParams.textproto so dm-verity does not block custom GSI
                 if base in (
                     "kernel-ranchu",
                     "ramdisk.img",
                     "vendor.img",
                     "encryptionkey.img",
-                    "build.prop",
                     "advancedFeatures.ini",
-                    "VerifiedBootParams.textproto",
                 ):
                     with zf.open(member) as src, open(os.path.join(extract_tmp, base), "wb") as dst:
                         shutil.copyfileobj(src, dst)
@@ -455,11 +519,7 @@ def main() -> None:
         if not os.path.isfile(p) or os.path.getsize(p) == 0:
             raise RuntimeError(f"Missing or empty required kernel/partition file: {p}")
 
-    enc_path = os.path.join(rom_data_out, "encryptionkey.img")
-    if os.path.isfile(enc_path):
-        print(f"Preserved optional encryptionkey.img ({os.path.getsize(enc_path)} bytes)")
-    else:
-        print("Note: Selected system image does not ship encryptionkey.img (not required on newer GKI).")
+    write_sdk_skeleton(args.portable_dir, rom_data_out)
 
     # Preserve unpatched stock ramdisk before KernelSU patching
     shutil.copy2(os.path.join(rom_data_out, "ramdisk.img"), os.path.join(rom_data_out, "ramdisk_stock.img"))

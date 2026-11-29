@@ -6,7 +6,11 @@ PORTABLE_DIR="${1:?Missing PORTABLE_DIR}"
 echo "=== Running strict Portable VM integrity assertions on $PORTABLE_DIR ==="
 
 REQUIRED_FILES=(
-  "$PORTABLE_DIR/Run_PixelOS.bat"
+  "$PORTABLE_DIR/Start_PixelOS17.bat"
+  "$PORTABLE_DIR/platforms/android-27/source.properties"
+  "$PORTABLE_DIR/platform-tools/source.properties"
+  "$PORTABLE_DIR/rom_data/source.properties"
+  "$PORTABLE_DIR/rom_data/build.prop"
   "$PORTABLE_DIR/emulator/emulator.exe"
   "$PORTABLE_DIR/emulator/platform-tools/adb.exe"
   "$PORTABLE_DIR/rom_data/kernel-ranchu"
@@ -27,6 +31,22 @@ for f in "${REQUIRED_FILES[@]}"; do
   fi
 done
 
+if [ -e "$PORTABLE_DIR/rom_data/VerifiedBootParams.textproto" ]; then
+  echo "ASSERTION FAILED: VerifiedBootParams.textproto must be omitted to bypass AVB dm-verity!"
+  exit 1
+fi
+
+if ! grep -q "ro.build.version.sdk=27" "$PORTABLE_DIR/rom_data/build.prop"; then
+  echo "ASSERTION FAILED: rom_data/build.prop missing ro.build.version.sdk=27"
+  exit 1
+fi
+
+USERDATA_BYTES=$(stat -c%s "$PORTABLE_DIR/rom_data/userdata.img")
+if [ "$USERDATA_BYTES" -gt 2147483648 ]; then
+  echo "ASSERTION FAILED: userdata.img exceeds 2GB limit ($USERDATA_BYTES bytes)"
+  exit 1
+fi
+
 QEMU_AARCH64=$(find "$PORTABLE_DIR/emulator" -type f -name "qemu-system-aarch64.exe" | head -n1 || true)
 if [ -z "$QEMU_AARCH64" ] || [ ! -s "$QEMU_AARCH64" ]; then
   echo "ASSERTION FAILED: Missing qemu-system-aarch64.exe under $PORTABLE_DIR/emulator"
@@ -34,17 +54,12 @@ if [ -z "$QEMU_AARCH64" ] || [ ! -s "$QEMU_AARCH64" ]; then
 fi
 echo "Found QEMU ARM64 binary: $QEMU_AARCH64"
 
-LIB_EGL=$(find "$PORTABLE_DIR/emulator" -type f -name "libEGL.dll" | head -n1 || true)
-LIB_GLES2=$(find "$PORTABLE_DIR/emulator" -type f -name "libGLESv2.dll" | head -n1 || true)
-if [ -z "$LIB_EGL" ] || [ ! -s "$LIB_EGL" ]; then
-  echo "ASSERTION FAILED: Missing libEGL.dll under $PORTABLE_DIR/emulator"
+QEMU_DIR=$(dirname "$QEMU_AARCH64")
+if [ ! -s "$QEMU_DIR/libEGL.dll" ] || [ ! -s "$QEMU_DIR/libGLESv2.dll" ]; then
+  echo "ASSERTION FAILED: SwiftShader libEGL.dll / libGLESv2.dll missing in $QEMU_DIR"
   exit 1
 fi
-if [ -z "$LIB_GLES2" ] || [ ! -s "$LIB_GLES2" ]; then
-  echo "ASSERTION FAILED: Missing libGLESv2.dll under $PORTABLE_DIR/emulator"
-  exit 1
-fi
-echo "Found ANGLE DLLs: $LIB_EGL | $LIB_GLES2"
+echo "Verified SwiftShader DLLs co-located in QEMU dir: $QEMU_DIR"
 
 for exe in \
   "$PORTABLE_DIR/emulator/emulator.exe" \

@@ -114,7 +114,7 @@ jobs:
           $defaultConfig = @'
           {
             "cpu_cores": 4,
-            "ram_mb": 4096,
+            "ram_mb": 3072,
             "resolution_preset": "Native / Default",
             "custom_width": 1080,
             "custom_height": 2400,

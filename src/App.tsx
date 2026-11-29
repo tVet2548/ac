@@ -94,33 +94,33 @@ export default function App() {
     () => [
       {
         id: 1,
-        title: '01. Runner Cleanup & SDK Acquisition',
+        title: '01. Runner Cleanup & Emulator v32.1.15',
         summary:
-          'Reclaims ~20 GB on ubuntu-latest, downloads the GSI image with SourceForge CLI user-agent handling, and extracts Windows Emulator + platform-tools into emulator/ and ARM64 ranchu into rom_data/.',
+          'Reclaims ~20 GB on ubuntu-latest, verifies HTTP 200 and bundles pinned Emulator v32.1.15 (ARM64 TCG), copies SwiftShader DLLs into QEMU dir, and downloads GSI + platform-tools.',
         inputs: config.gsiUrl,
-        outputs: 'emulator/emulator.exe · emulator/platform-tools/adb.exe · ANGLE DLLs · rom_data/kernel-ranchu',
+        outputs: 'emulator/emulator.exe (v32.1.15) · qemu/windows-x86_64/libEGL.dll · rom_data/kernel-ranchu',
         commands: [
-          'sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/share/boost',
+          'curl -sIL -o /dev/null -w "%{http_code}" https://dl.google.com/android/repository/emulator-windows_x64-10696886.zip',
           'aria2c -x 8 -s 8 --user-agent="Wget/1.21.4" "$GSI_URL"',
           'python3 scripts/resolve_sdk.py --gki-preference ' + config.gkiPreference,
         ],
         criticalGuard:
-          'Rejects payloads under 100 MB or HTML/ASCII responses; verifies SHA-1 from repository2-3.xml.',
+          'Avoids v33-v37 TCG/ANGLE crashes; forces SwiftShader DLLs inside emulator/qemu/windows-x86_64/.',
       },
       {
         id: 2,
-        title: '02. GSI Dissection & Sparse Userdata',
+        title: '02. GSI Dissection & 2GB Userdata',
         summary:
-          'Detects Android Sparse header (0xED26FF3A) and converts via simg2img, unpacks dynamic super.img (0x616c4467) if present, verifies ext4/erofs superblock, and formats an 8 GB sparse userdata.img (expandable +10GB on Windows).',
+          'Detects Android Sparse header (0xED26FF3A) and converts via simg2img, unpacks dynamic super.img (0x616c4467) if present, verifies ext4/erofs superblock, and formats a 2 GB userdata.img (~7.5 GB total extracted).',
         inputs: 'gsi_input.img (decompressed raw or sparse)',
-        outputs: 'rom_data/system.img · rom_data/userdata.img (8 GB virtual / ~68 MB physical)',
+        outputs: 'rom_data/system.img · rom_data/userdata.img (2 GB virtual cap)',
         commands: [
           'simg2img gsi_input.img gsi_raw.img && rm -f gsi_input.img',
           'python3 scripts/lpunpack.py gsi_raw.img rom_data system',
-          'truncate -s 8G userdata.img && mkfs.ext4 -F -L data userdata.img',
+          'truncate -s 2G userdata.img && mkfs.ext4 -F -L data userdata.img',
         ],
         criticalGuard:
-          'Deletes intermediate compressed archives immediately after extraction; aborts if neither ext4 nor erofs magic matches.',
+          'Prevents Windows 7-Zip sparse expansion bloat; first-boot Start_PixelOS17.bat runs NTFS compact /c.',
       },
       {
         id: 3,
@@ -131,7 +131,7 @@ export default function App() {
         outputs: 'rom_data/ramdisk_stock.img · rom_data/ramdisk_ksu.img · tools/apk/KernelSU.apk',
         commands: [
           'Extract KMI from kernel-ranchu (android15-6.6 -> fallback android14-6.1)',
-          'ksud boot-patch -b init_boot.img -m kernelsu.ko --magiskboot ./magiskboot --kmi "$KMI"',
+          'ksud boot-patch -b ramdisk_stock.img -m kernelsu.ko --kmi "$KMI" --ramdisk --out-name ramdisk_ksu.img',
           'cpio -t < verify_ramdisk.cpio | grep -qxE "init|init.real|kernelsu.ko"',
         ],
         criticalGuard:
@@ -139,18 +139,18 @@ export default function App() {
       },
       {
         id: 4,
-        title: '04. Desktop EXE, Scrcpy & Releases',
+        title: '04. API 27 SDK, Start_PixelOS17 & Fast 7z',
         summary:
-          'Compiles PixelOS_Launcher.exe (CustomTkinter + windnd + Win32 Job Object) bundled with Genymobile/scrcpy win64 on windows-latest, while Ubuntu splits the ROM package into < 1.9 GB 7z volumes.',
+          'Writes API 27 SDK skeleton without VerifiedBootParams.textproto, builds self-healing Start_PixelOS17.bat (-accel off, -memory 3072, -no-snapshot-save/-load), and packs fast -mx=1 split 7z volumes on push & dispatch.',
         inputs: `${config.vmCores} Cores · ${config.memoryMb} MB · -gpu ${config.gpuBackend}`,
-        outputs: `PixelOS_Launcher_Portable.zip + PixelOS17_Portable.7z.001+ (< ${config.splitVolumeMb} MB/part)`,
+        outputs: `Start_PixelOS17.bat + PixelOS_Launcher_Portable.zip + PixelOS17_Portable.7z.001+`,
         commands: [
-          'pyinstaller --onefile --noconsole --collect-all customtkinter --collect-all windnd launcher/pixelos_launcher.py',
+          'Start_PixelOS17.bat -> adb start-server + compact /c + -accel off -gpu swiftshader_indirect',
           `scrcpy.exe --video-codec=h264 --max-fps=60 --video-bit-rate=8M --render-driver=direct3d`,
-          `7z a -t7z -mx=5 -v${config.splitVolumeMb}m PixelOS17_Portable.7z PixelOS17_Portable`,
+          `7z a -t7z -mx=1 -mmt=on -v${config.splitVolumeMb}m PixelOS17_Portable.7z PixelOS17_Portable`,
         ],
         criticalGuard:
-          'Verifies PE32+ executable > 5 MB, tools/scrcpy/scrcpy.exe, and every .7z.* part < 1.9 GB before Release upload.',
+          'Auto-triggers on push to main/master; verifies PE32+ binaries, absent AVB textproto, and every .7z.* part < 1.9 GB.',
       },
     ],
     [config],
@@ -180,9 +180,9 @@ export default function App() {
     { phase: 'Purge Android SDK, .NET, GHC, Boost', delta: '+18.5 GB', freeAfter: '32.5 GB', note: 'Pre-build cleanup' },
     { phase: 'Download GSI (.gz) & extract raw', delta: '-10.2 GB', freeAfter: '22.3 GB', note: 'Before deleting .gz' },
     { phase: 'Delete .gz / sparse image after convert', delta: '+4.8 GB', freeAfter: '27.1 GB', note: 'Immediate rm -f' },
-    { phase: 'Windows Emulator + ADB + ARM64 AOSP', delta: '-3.1 GB', freeAfter: '24.0 GB', note: 'ZIP deleted post-unzip' },
-    { phase: '8 GB Sparse ext4 userdata.img', delta: '-0.07 GB', freeAfter: '23.9 GB', note: 'Physical blocks only' },
-    { phase: 'Split 7z archives (< 1.9 GB/part)', delta: '-3.4 GB', freeAfter: '20.5 GB', note: 'Peak buffer remaining' },
+    { phase: 'Emulator v32.1.15 + ADB + ARM64 GKI', delta: '-2.8 GB', freeAfter: '24.3 GB', note: 'ZIP deleted post-unzip' },
+    { phase: '2 GB Sparse ext4 userdata.img', delta: '-0.03 GB', freeAfter: '24.2 GB', note: '~7.5GB extracted on NTFS' },
+    { phase: 'Fast -mx=1 Split 7z (< 1.9 GB/part)', delta: '-3.6 GB', freeAfter: '20.6 GB', note: '~1 min archive step' },
   ];
 
   const handleCopy = async (id: string, text: string) => {
@@ -402,8 +402,8 @@ export default function App() {
                 }
                 className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm font-mono text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-600"
               >
+                <option value="swiftshader_indirect">swiftshader_indirect (Safe CPU)</option>
                 <option value="angle_indirect">angle_indirect (DX11)</option>
-                <option value="swiftshader_indirect">swiftshader_indirect (CPU)</option>
                 <option value="host">host (Native OpenGL)</option>
               </select>
             </div>
@@ -513,7 +513,7 @@ export default function App() {
                   onClick={() => setActiveTab('matrix')}
                   className="px-3.5 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
-                  14 Assertions
+                  {ASSERTION_MATRIX.length} Assertions
                 </button>
               </div>
             </div>

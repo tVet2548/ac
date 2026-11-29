@@ -1,10 +1,11 @@
 @echo off
 setlocal enabledelayedexpansion
 
-:: Zero-Install Portable Root Resolution (Emergency CLI Fallback)
+:: Zero-Install Portable Root Resolution
 set "VM_ROOT=%~dp0"
 if "%VM_ROOT:~-1%"=="\" set "VM_ROOT=%VM_ROOT:~0,-1%"
 
+set "ANDROID_SDK_ROOT=%VM_ROOT%"
 set "ANDROID_SDK_HOME=%VM_ROOT%\data"
 set "ANDROID_AVD_HOME=%VM_ROOT%\avd"
 set "ANDROID_EMULATOR_HOME=%VM_ROOT%\data\.android"
@@ -24,12 +25,31 @@ if not exist "%EMU_EXE%" (
 )
 
 echo ============================================================================
-echo   PixelOS 17 Portable Android VM (KernelSU LKM + ANGLE DX11)
+echo   PixelOS 17 Portable Android VM (Emulator v32.1.15 + SwiftShader + KSU)
 echo   Hardware Profile: __VM_CORES__ Cores / __VM_MEMORY_MB__ MB RAM / GPU: __GPU_BACKEND__
 echo ============================================================================
 echo.
 
+:: Force SwiftShader DLLs in emulator\qemu\windows-x86_64\ to prevent legacy D3D11 crashes
+set "QEMU_DIR=%VM_ROOT%\emulator\qemu\windows-x86_64"
+set "SWIFT_DIR=%VM_ROOT%\emulator\lib64\gles_swiftshader"
+if exist "%QEMU_DIR%" (
+    if exist "%SWIFT_DIR%\libEGL.dll" copy /Y "%SWIFT_DIR%\libEGL.dll" "%QEMU_DIR%\libEGL.dll" >nul 2>&1
+    if exist "%SWIFT_DIR%\libGLESv2.dll" copy /Y "%SWIFT_DIR%\libGLESv2.dll" "%QEMU_DIR%\libGLESv2.dll" >nul 2>&1
+)
+
+:: One-time NTFS transparent compression to save ~4GB disk space on Windows
+if not exist "%ROM_DIR%\.ntfs_compacted" (
+    echo [STORAGE] Running first-boot NTFS compression on system.img and userdata.img...
+    if exist "%ROM_DIR%\system.img" compact /c "%ROM_DIR%\system.img" >nul 2>&1
+    if exist "%ROM_DIR%\userdata.img" compact /c "%ROM_DIR%\userdata.img" >nul 2>&1
+    echo compacted>"%ROM_DIR%\.ntfs_compacted"
+)
+
+:: Ensure ADB daemon on port 5037 is alive before emulator launch
 if exist "%ADB_EXE%" (
+    echo [ADB] Starting ADB server on port 5037...
+    "%ADB_EXE%" start-server >nul 2>&1
     start "" /b cmd /c ""%~f0" --post-boot"
 )
 
@@ -44,6 +64,9 @@ if exist "%ADB_EXE%" (
   -cores __VM_CORES__ ^
   -memory __VM_MEMORY_MB__ ^
   -gpu __GPU_BACKEND__ ^
+  -accel off ^
+  -feature -EncryptUserData,-DynamicPartition,-SystemAsRoot,-WindowsHypervisorPlatform,-Vulkan ^
+  -no-snapshot -no-snapshot-save -no-snapshot-load ^
   __NO_ANIM_FLAGS__ ^
   __QEMU_TCG_FLAGS__
 
@@ -57,7 +80,7 @@ set "BOOT_VAL="
 for /f "delims=" %%A in ('"%ADB_EXE%" shell getprop sys.boot_completed 2^>nul') do set "BOOT_VAL=%%A"
 if "%BOOT_VAL%"=="1" goto :boot_ready
 set /a RETRIES+=1
-if %RETRIES% GEQ 180 exit /b 0
+if %RETRIES% GEQ 240 exit /b 0
 timeout /t 2 /nobreak >nul
 goto :wait_boot_loop
 

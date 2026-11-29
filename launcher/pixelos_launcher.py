@@ -71,7 +71,7 @@ RESOLUTION_PRESETS: dict[str, tuple[int, int, int] | None] = {
 
 DEFAULT_CONFIG: dict = {
     "cpu_cores": DEFAULT_CORES,
-    "ram_mb": 4096,
+    "ram_mb": 3072,
     "resolution_preset": "Native / Default",
     "custom_width": 1080,
     "custom_height": 2400,
@@ -100,7 +100,7 @@ def load_config() -> dict:
         except Exception:
             pass
     cfg["cpu_cores"] = max(1, min(HOST_CPU_MAX, int(cfg.get("cpu_cores", DEFAULT_CORES))))
-    cfg["ram_mb"] = max(2048, min(16384, int(cfg.get("ram_mb", 4096))))
+    cfg["ram_mb"] = max(2048, min(16384, int(cfg.get("ram_mb", 3072))))
     return cfg
 
 
@@ -392,7 +392,7 @@ class PixelOSLauncherApp(ctk.CTk):
 
         # RAM Slider
         ctk.CTkLabel(hw_frame, text="Dung lượng RAM:").grid(row=2, column=0, padx=14, pady=6, sticky="w")
-        self.ram_val_label = ctk.CTkLabel(hw_frame, text="4096 MB", font=ctk.CTkFont(family="Consolas", weight="bold"))
+        self.ram_val_label = ctk.CTkLabel(hw_frame, text="3072 MB", font=ctk.CTkFont(family="Consolas", weight="bold"))
         self.ram_val_label.grid(row=2, column=2, padx=14, pady=6, sticky="e")
         self.ram_slider = ctk.CTkSlider(
             hw_frame,
@@ -518,7 +518,7 @@ class PixelOSLauncherApp(ctk.CTk):
 
         ctk.CTkLabel(
             action_bar,
-            text="Cố định: -gpu angle_indirect (DX11) · -no-boot-anim · -qt-hide-window · TCG multi",
+            text="Cố định: Emulator v32.1.15 · -gpu swiftshader_indirect · -accel off · TCG multi",
             font=ctk.CTkFont(family="Consolas", size=11),
             text_color="#94A3B8",
         ).pack(side="right", padx=14)
@@ -855,9 +855,9 @@ class PixelOSLauncherApp(ctk.CTk):
         with open(AVD_DIR / "PixelOS17.ini", "w", encoding="utf-8") as f:
             f.write(
                 "avd.ini.encoding=UTF-8\n"
-                f"path={AVD_DIR / 'PixelOS17.avd'}\n"
+                "path=avd/PixelOS17.avd\n"
                 "path.rel=avd/PixelOS17.avd\n"
-                "target=android-35\n"
+                "target=android-27\n"
             )
 
         with open(AVD_DIR / "PixelOS17.avd" / "config.ini", "w", encoding="utf-8") as f:
@@ -866,7 +866,8 @@ class PixelOSLauncherApp(ctk.CTk):
                 "abi.type=arm64-v8a\n"
                 "avd.ini.displayname=PixelOS 17 Portable\n"
                 "avd.ini.encoding=UTF-8\n"
-                "disk.dataPartition.size=8192M\n"
+                "disk.dataPartition.size=2048M\n"
+                "fastboot.forceColdBoot=yes\n"
                 "hw.accelerometer=yes\n"
                 "hw.audioInput=yes\n"
                 "hw.battery=yes\n"
@@ -878,7 +879,7 @@ class PixelOSLauncherApp(ctk.CTk):
                 "hw.device.name=pixel_7\n"
                 "hw.gps=yes\n"
                 "hw.gpu.enabled=yes\n"
-                "hw.gpu.mode=angle_indirect\n"
+                "hw.gpu.mode=swiftshader_indirect\n"
                 "hw.initialOrientation=Portrait\n"
                 "hw.keyboard=yes\n"
                 f"hw.lcd.density={dpi}\n"
@@ -977,9 +978,26 @@ class PixelOSLauncherApp(ctk.CTk):
     ) -> None:
         try:
             env = os.environ.copy()
+            env["ANDROID_SDK_ROOT"] = str(BASE_DIR)
             env["ANDROID_SDK_HOME"] = str(DATA_DIR)
             env["ANDROID_AVD_HOME"] = str(AVD_DIR)
             env["ANDROID_EMULATOR_HOME"] = str(DATA_DIR / ".android")
+
+            qemu_dir = EMULATOR_DIR / "qemu" / "windows-x86_64"
+            swift_dir = EMULATOR_DIR / "lib64" / "gles_swiftshader"
+            if qemu_dir.is_dir() and swift_dir.is_dir():
+                for dll_name in ("libEGL.dll", "libGLESv2.dll"):
+                    src_dll = swift_dir / dll_name
+                    if src_dll.is_file():
+                        try:
+                            shutil.copy2(src_dll, qemu_dir / dll_name)
+                        except Exception:
+                            pass
+
+            try:
+                self._run_adb(["start-server"], timeout=10)
+            except Exception:
+                pass
 
             cmd = [
                 str(EMULATOR_EXE),
@@ -992,8 +1010,12 @@ class PixelOSLauncherApp(ctk.CTk):
                 "-data", str(ROM_DATA_DIR / "userdata.img"),
                 "-cores", str(self.cfg["cpu_cores"]),
                 "-memory", str(self.cfg["ram_mb"]),
-                "-gpu", "angle_indirect",
+                "-gpu", "swiftshader_indirect",
+                "-accel", "off",
+                "-feature", "-EncryptUserData,-DynamicPartition,-SystemAsRoot,-WindowsHypervisorPlatform,-Vulkan",
                 "-no-snapshot",
+                "-no-snapshot-save",
+                "-no-snapshot-load",
                 "-no-boot-anim",
                 "-qt-hide-window",
             ]
