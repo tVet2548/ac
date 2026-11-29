@@ -849,23 +849,25 @@ class PixelOSLauncherApp(ctk.CTk):
         )
 
     def _ensure_avd_files(self, w: int, h: int, dpi: int) -> None:
-        (AVD_DIR / "PixelOS17.avd").mkdir(parents=True, exist_ok=True)
+        avd_subdir = AVD_DIR / "PixelOS17.avd"
+        avd_subdir.mkdir(parents=True, exist_ok=True)
         (DATA_DIR / ".android").mkdir(parents=True, exist_ok=True)
 
         with open(AVD_DIR / "PixelOS17.ini", "w", encoding="utf-8") as f:
             f.write(
                 "avd.ini.encoding=UTF-8\n"
-                "path=avd/PixelOS17.avd\n"
-                "path.rel=avd/PixelOS17.avd\n"
+                f"path={avd_subdir}\n"
+                "path.rel=PixelOS17.avd\n"
                 "target=android-27\n"
             )
 
-        with open(AVD_DIR / "PixelOS17.avd" / "config.ini", "w", encoding="utf-8") as f:
+        with open(avd_subdir / "config.ini", "w", encoding="utf-8") as f:
             f.write(
                 "AvdId=PixelOS17\n"
                 "abi.type=arm64-v8a\n"
                 "avd.ini.displayname=PixelOS 17 Portable\n"
                 "avd.ini.encoding=UTF-8\n"
+                "image.sysdir.1=rom_data/\n"
                 "disk.dataPartition.size=2048M\n"
                 "fastboot.forceColdBoot=yes\n"
                 "hw.accelerometer=yes\n"

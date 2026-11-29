@@ -17,6 +17,15 @@ set "ROM_DIR=%VM_ROOT%\rom_data"
 if "%~1"=="--post-boot" goto :post_boot
 
 if not exist "%ANDROID_SDK_HOME%\.android" mkdir "%ANDROID_SDK_HOME%\.android"
+if not exist "%ANDROID_AVD_HOME%\PixelOS17.avd" mkdir "%ANDROID_AVD_HOME%\PixelOS17.avd"
+
+:: Keep PixelOS17.ini portable across any Windows drive/folder
+(
+    echo avd.ini.encoding=UTF-8
+    echo path=%ANDROID_AVD_HOME%\PixelOS17.avd
+    echo path.rel=PixelOS17.avd
+    echo target=android-27
+) > "%ANDROID_AVD_HOME%\PixelOS17.ini"
 
 if not exist "%EMU_EXE%" (
     echo [ERROR] Missing emulator.exe at "%EMU_EXE%"

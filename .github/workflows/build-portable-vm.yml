@@ -171,16 +171,17 @@ jobs:
 
           cat > "$PORTABLE_DIR/avd/PixelOS17.ini" << 'EOF'
           avd.ini.encoding=UTF-8
-          path=avd/PixelOS17.avd
-          path.rel=avd/PixelOS17.avd
+          path.rel=PixelOS17.avd
           target=android-27
           EOF
+          sed -i 's/^[[:space:]]*//' "$PORTABLE_DIR/avd/PixelOS17.ini"
 
           cat > "$PORTABLE_DIR/avd/PixelOS17.avd/config.ini" << EOF
           AvdId=PixelOS17
           abi.type=arm64-v8a
           avd.ini.displayname=PixelOS 17 Portable
           avd.ini.encoding=UTF-8
+          image.sysdir.1=rom_data/
           disk.dataPartition.size=2048M
           fastboot.forceColdBoot=yes
           hw.accelerometer=yes
@@ -211,6 +212,7 @@ jobs:
           skin.dynamic=yes
           vm.heapSize=512
           EOF
+          sed -i 's/^[[:space:]]*//' "$PORTABLE_DIR/avd/PixelOS17.avd/config.ini"
 
           bash scripts/verify_portable_bundle.sh "$PORTABLE_DIR"
 

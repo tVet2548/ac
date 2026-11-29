@@ -41,6 +41,16 @@ if ! grep -q "ro.build.version.sdk=27" "$PORTABLE_DIR/rom_data/build.prop"; then
   exit 1
 fi
 
+if ! grep -q "^path\.rel=PixelOS17\.avd$" "$PORTABLE_DIR/avd/PixelOS17.ini"; then
+  echo "ASSERTION FAILED: avd/PixelOS17.ini must set path.rel=PixelOS17.avd"
+  exit 1
+fi
+
+if grep -qE '^[[:space:]]+' "$PORTABLE_DIR/avd/PixelOS17.avd/config.ini"; then
+  echo "ASSERTION FAILED: avd/PixelOS17.avd/config.ini contains leading whitespace!"
+  exit 1
+fi
+
 USERDATA_BYTES=$(stat -c%s "$PORTABLE_DIR/rom_data/userdata.img")
 if [ "$USERDATA_BYTES" -gt 2147483648 ]; then
   echo "ASSERTION FAILED: userdata.img exceeds 2GB limit ($USERDATA_BYTES bytes)"

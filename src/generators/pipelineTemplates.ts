@@ -358,16 +358,17 @@ jobs:
 
           cat > "$PORTABLE_DIR/avd/PixelOS17.ini" << 'EOF'
           avd.ini.encoding=UTF-8
-          path=avd/PixelOS17.avd
-          path.rel=avd/PixelOS17.avd
+          path.rel=PixelOS17.avd
           target=android-27
           EOF
+          sed -i 's/^[[:space:]]*//' "$PORTABLE_DIR/avd/PixelOS17.ini"
 
           cat > "$PORTABLE_DIR/avd/PixelOS17.avd/config.ini" << EOF
           AvdId=PixelOS17
           abi.type=arm64-v8a
           avd.ini.displayname=PixelOS 17 Portable
           avd.ini.encoding=UTF-8
+          image.sysdir.1=rom_data/
           disk.dataPartition.size=2048M
           fastboot.forceColdBoot=yes
           hw.accelerometer=yes
@@ -398,6 +399,7 @@ jobs:
           skin.dynamic=yes
           vm.heapSize=512
           EOF
+          sed -i 's/^[[:space:]]*//' "$PORTABLE_DIR/avd/PixelOS17.avd/config.ini"
 
           bash scripts/verify_portable_bundle.sh "$PORTABLE_DIR"
 
@@ -473,6 +475,15 @@ set "ROM_DIR=%VM_ROOT%\\rom_data"
 if "%~1"=="--post-boot" goto :post_boot
 
 if not exist "%ANDROID_SDK_HOME%\\.android" mkdir "%ANDROID_SDK_HOME%\\.android"
+if not exist "%ANDROID_AVD_HOME%\\PixelOS17.avd" mkdir "%ANDROID_AVD_HOME%\\PixelOS17.avd"
+
+:: Keep PixelOS17.ini portable across any Windows drive/folder
+(
+    echo avd.ini.encoding=UTF-8
+    echo path=%ANDROID_AVD_HOME%\\PixelOS17.avd
+    echo path.rel=PixelOS17.avd
+    echo target=android-27
+) > "%ANDROID_AVD_HOME%\\PixelOS17.ini"
 
 if not exist "%EMU_EXE%" (
     echo [ERROR] Missing emulator.exe at "%EMU_EXE%"
