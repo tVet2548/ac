@@ -98,7 +98,7 @@ export default function App() {
         summary:
           'Reclaims ~20 GB on ubuntu-latest, verifies HTTP 200 and bundles pinned Emulator v32.1.15 (ARM64 TCG), copies SwiftShader DLLs into QEMU dir, and downloads GSI + platform-tools.',
         inputs: config.gsiUrl,
-        outputs: 'emulator/emulator.exe (v32.1.15) · qemu/windows-x86_64/libEGL.dll · rom_data/kernel-ranchu',
+        outputs: 'qemu/windows-x86_64/qemu-system-aarch64.exe (v32.1.15) · libEGL.dll · rom_data/kernel-ranchu',
         commands: [
           'curl -sIL -o /dev/null -w "%{http_code}" https://dl.google.com/android/repository/emulator-windows_x64-10696886.zip',
           'aria2c -x 8 -s 8 --user-agent="Wget/1.21.4" "$GSI_URL"',
@@ -139,18 +139,18 @@ export default function App() {
       },
       {
         id: 4,
-        title: '04. Dynamic SDK, Start_PixelOS17 & Fast 7z',
+        title: '04. Dynamic SDK, Direct QEMU & Fast 7z',
         summary:
-          'Writes API-matched SDK skeleton without VerifiedBootParams.textproto, builds Start_PixelOS17.bat (-encryption-key, -no-cache, -accel off), and packs fast -mx=1 split 7z volumes.',
+          'Writes API-matched SDK skeleton without VerifiedBootParams.textproto, invokes qemu-system-aarch64.exe directly with Qt/lib64 env (bypassing emulator.exe API>=28 check), and packs -mx=1 split 7z volumes.',
         inputs: `${config.vmCores} Cores · ${config.memoryMb} MB · -gpu ${config.gpuBackend}`,
         outputs: `Start_PixelOS17.bat + PixelOS_Launcher_Portable.zip + PixelOS17_Portable.7z.001+`,
         commands: [
-          'Start_PixelOS17.bat -> adb start-server + compact /c + -encryption-key -no-cache -accel off',
+          'qemu-system-aarch64.exe -avd PixelOS17 -sysdir rom_data -encryption-key ... -gpu swiftshader_indirect -accel off',
           `scrcpy.exe --video-codec=h264 --max-fps=60 --video-bit-rate=8M --render-driver=direct3d`,
           `7z a -t7z -mx=1 -mmt=on -v${config.splitVolumeMb}m PixelOS17_Portable.7z PixelOS17_Portable`,
         ],
         criticalGuard:
-          'Auto-triggers on push to main/master; verifies PE32+ binaries, GPT+AVB0+super, absent AVB textproto, and every .7z.* part < 1.9 GB.',
+          'Auto-triggers on push to main/master; verifies PE32+ binaries, Qt/lib64 DLLs, GPT+AVB0+super, absent AVB textproto, and every .7z.* part < 1.9 GB.',
       },
     ],
     [config],

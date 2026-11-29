@@ -160,9 +160,9 @@ export const ASSERTION_MATRIX: AssertionRule[] = [
   {
     id: 'portable-paths',
     stage: 'Stage 4: Portable VM',
-    target: 'Start_PixelOS17.bat & Self-Contained AVD',
-    check: 'Relative %~dp0 pathing, -encryption-key, -no-cache, -accel off, -no-snapshot-save/-load, fastboot.forceColdBoot=yes',
-    threshold: 'All required ROM bundle files & PE32+ binaries verified',
+    target: 'Direct qemu-system-aarch64.exe Launch & Self-Contained AVD',
+    check: 'Bypass emulator.exe API>=28 check; set PATH(swiftshader/qt/lib64), QT_QPA_PLATFORM_PLUGIN_PATH, QT_OPENGL=software, -encryption-key, -accel off',
+    threshold: 'All required ROM bundle files, Qt/lib64 DLLs & PE32+ binaries verified',
     onFailure: 'verify_portable_bundle.sh exits 1',
   },
   {
@@ -470,8 +470,9 @@ set "ANDROID_SDK_ROOT=%VM_ROOT%"
 set "ANDROID_SDK_HOME=%VM_ROOT%\\data"
 set "ANDROID_AVD_HOME=%VM_ROOT%\\avd"
 set "ANDROID_EMULATOR_HOME=%VM_ROOT%\\data\\.android"
-set "EMU_EXE=%VM_ROOT%\\emulator\\emulator.exe"
-set "ADB_EXE=%VM_ROOT%\\emulator\\platform-tools\\adb.exe"
+set "EMU_DIR=%VM_ROOT%\\emulator"
+set "QEMU_EXE=%EMU_DIR%\\qemu\\windows-x86_64\\qemu-system-aarch64.exe"
+set "ADB_EXE=%EMU_DIR%\\platform-tools\\adb.exe"
 set "KSU_APK=%VM_ROOT%\\tools\\apk\\KernelSU.apk"
 set "ROM_DIR=%VM_ROOT%\\rom_data"
 
@@ -494,21 +495,35 @@ if exist "%ROM_DIR%\\build.prop" (
     echo target=android-%API_LEVEL%
 ) > "%ANDROID_AVD_HOME%\\PixelOS17.ini"
 
-if not exist "%EMU_EXE%" (
-    echo [ERROR] Missing emulator.exe at "%EMU_EXE%"
+if not exist "%QEMU_EXE%" (
+    echo [ERROR] Missing qemu-system-aarch64.exe at "%QEMU_EXE%"
     pause
     exit /b 1
 )
 
 echo ============================================================================
-echo   PixelOS 17 Portable Android VM (Emulator v32.1.15 + SwiftShader + KSU)
+echo   PixelOS 17 Portable Android VM (QEMU ARM64 v32.1.15 + SwiftShader + KSU)
 echo   Hardware Profile: ${config.vmCores} Cores / ${config.memoryMb} MB RAM / GPU: ${config.gpuBackend} / API %API_LEVEL%
 echo ============================================================================
 echo.
 
-:: Force SwiftShader DLLs in emulator\\qemu\\windows-x86_64\\ to prevent legacy D3D11 crashes
-set "QEMU_DIR=%VM_ROOT%\\emulator\\qemu\\windows-x86_64"
-set "SWIFT_DIR=%VM_ROOT%\\emulator\\lib64\\gles_swiftshader"
+:: Replicate emulator.exe library/Qt env setup and launch qemu-system-aarch64.exe directly
+:: (bypasses emulator.exe wrapper's hardcoded ARM64 apiLevel>=28 check)
+set "QEMU_DIR=%EMU_DIR%\\qemu\\windows-x86_64"
+set "LIB64_DIR=%EMU_DIR%\\lib64"
+set "QT_LIB_DIR=%LIB64_DIR%\\qt\\lib"
+set "QT_PLUGINS_DIR=%LIB64_DIR%\\qt\\plugins"
+set "SWIFT_DIR=%LIB64_DIR%\\gles_swiftshader"
+
+set "ANDROID_EMULATOR_LAUNCHER_DIR=%EMU_DIR%"
+set "ANDROID_EMU_ENABLE_CRASH_REPORTING=0"
+set "QT_QPA_PLATFORM_PLUGIN_PATH=%QT_PLUGINS_DIR%"
+set "QT_PLUGIN_PATH=%QT_PLUGINS_DIR%"
+set "QT_LOGGING_RULES=default.warning=false"
+set "QT_OPENGL=software"
+set "QMLSCENE_DEVICE=softwarecontext"
+set "PATH=%SWIFT_DIR%;%QT_LIB_DIR%;%LIB64_DIR%;%QEMU_DIR%;%PATH%"
+
 if exist "%QEMU_DIR%" (
     if exist "%SWIFT_DIR%\\libEGL.dll" copy /Y "%SWIFT_DIR%\\libEGL.dll" "%QEMU_DIR%\\libEGL.dll" >nul 2>&1
     if exist "%SWIFT_DIR%\\libGLESv2.dll" copy /Y "%SWIFT_DIR%\\libGLESv2.dll" "%QEMU_DIR%\\libGLESv2.dll" >nul 2>&1
@@ -532,7 +547,7 @@ ${postBootSpawn}
 set ENC_ARG=
 if exist "%ROM_DIR%\\encryptionkey.img" set ENC_ARG=-encryption-key "%ROM_DIR%\\encryptionkey.img"
 
-"%EMU_EXE%" ^
+"%QEMU_EXE%" ^
   -avd PixelOS17 ^
   -sysdir "%ROM_DIR%" ^
   -kernel "%ROM_DIR%\\kernel-ranchu" ^
@@ -639,7 +654,7 @@ export function getAllGeneratedFiles(config: PipelineConfig): GeneratedFileItem[
       language: 'batch',
       executable: false,
       stage: 'Stage 4 · Self-Healing Startup Script',
-      description: 'Runs adb start-server, NTFS compact /c, Emulator v32.1.15 SwiftShader/-encryption-key/-no-cache/-accel off, and --post-boot automation.',
+      description: 'Runs adb start-server, NTFS compact /c, sets Qt/lib64 env, and launches qemu-system-aarch64.exe directly (bypassing emulator.exe API>=28 check).',
       content: generateStartBatch(config),
     },
     {

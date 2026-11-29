@@ -195,7 +195,16 @@ if [ ! -s "$QEMU_DIR/libEGL.dll" ] || [ ! -s "$QEMU_DIR/libGLESv2.dll" ]; then
   echo "ASSERTION FAILED: SwiftShader libEGL.dll / libGLESv2.dll missing in $QEMU_DIR"
   exit 1
 fi
-echo "Verified SwiftShader DLLs co-located in QEMU dir: $QEMU_DIR"
+for rt_dll in \
+  "$PORTABLE_DIR/emulator/lib64/libOpenglRender.dll" \
+  "$PORTABLE_DIR/emulator/lib64/qt/lib/Qt5CoreAndroidEmu.dll" \
+  "$PORTABLE_DIR/emulator/lib64/qt/plugins/platforms/qwindows.dll"; do
+  if [ ! -s "$rt_dll" ]; then
+    echo "ASSERTION FAILED: Missing QEMU runtime dependency: $rt_dll"
+    exit 1
+  fi
+done
+echo "Verified SwiftShader & Qt/lib64 runtime DLLs for direct QEMU launch: $QEMU_DIR"
 
 for exe in \
   "$PORTABLE_DIR/emulator/emulator.exe" \

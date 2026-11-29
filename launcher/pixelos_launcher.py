@@ -49,6 +49,7 @@ BASE_DIR = get_base_dir()
 CONFIG_PATH = BASE_DIR / "config.json"
 EMULATOR_DIR = BASE_DIR / "emulator"
 EMULATOR_EXE = EMULATOR_DIR / "emulator.exe"
+QEMU_AARCH64_EXE = EMULATOR_DIR / "qemu" / "windows-x86_64" / "qemu-system-aarch64.exe"
 ADB_EXE = EMULATOR_DIR / "platform-tools" / "adb.exe"
 ROM_DATA_DIR = BASE_DIR / "rom_data"
 AVD_DIR = BASE_DIR / "avd"
@@ -969,7 +970,7 @@ class PixelOSLauncherApp(ctk.CTk):
 
         missing = [
             p for p in (
-                EMULATOR_EXE,
+                QEMU_AARCH64_EXE,
                 ADB_EXE,
                 ROM_DATA_DIR / "kernel-ranchu",
                 ROM_DATA_DIR / "system.img",
@@ -1040,9 +1041,26 @@ class PixelOSLauncherApp(ctk.CTk):
             env["ANDROID_SDK_HOME"] = str(DATA_DIR)
             env["ANDROID_AVD_HOME"] = str(AVD_DIR)
             env["ANDROID_EMULATOR_HOME"] = str(DATA_DIR / ".android")
+            env["ANDROID_EMULATOR_LAUNCHER_DIR"] = str(EMULATOR_DIR)
+            env["ANDROID_EMU_ENABLE_CRASH_REPORTING"] = "0"
 
             qemu_dir = EMULATOR_DIR / "qemu" / "windows-x86_64"
-            swift_dir = EMULATOR_DIR / "lib64" / "gles_swiftshader"
+            lib64_dir = EMULATOR_DIR / "lib64"
+            qt_lib_dir = lib64_dir / "qt" / "lib"
+            qt_plugins_dir = lib64_dir / "qt" / "plugins"
+            swift_dir = lib64_dir / "gles_swiftshader"
+
+            if qt_plugins_dir.is_dir():
+                env["QT_QPA_PLATFORM_PLUGIN_PATH"] = str(qt_plugins_dir)
+                env["QT_PLUGIN_PATH"] = str(qt_plugins_dir)
+            env["QT_LOGGING_RULES"] = "default.warning=false"
+            env["QT_OPENGL"] = "software"
+            env["QMLSCENE_DEVICE"] = "softwarecontext"
+
+            dll_search_dirs = [str(d) for d in (swift_dir, qt_lib_dir, lib64_dir, qemu_dir) if d.is_dir()]
+            if dll_search_dirs:
+                env["PATH"] = os.pathsep.join(dll_search_dirs) + os.pathsep + env.get("PATH", "")
+
             if qemu_dir.is_dir() and swift_dir.is_dir():
                 for dll_name in ("libEGL.dll", "libGLESv2.dll"):
                     src_dll = swift_dir / dll_name
@@ -1060,7 +1078,7 @@ class PixelOSLauncherApp(ctk.CTk):
             api_level = read_rom_api_level()
             enc_key_path = ROM_DATA_DIR / "encryptionkey.img"
             cmd = [
-                str(EMULATOR_EXE),
+                str(QEMU_AARCH64_EXE),
                 "-avd", "PixelOS17",
                 "-sysdir", str(ROM_DATA_DIR),
                 "-kernel", str(ROM_DATA_DIR / "kernel-ranchu"),
@@ -1091,7 +1109,7 @@ class PixelOSLauncherApp(ctk.CTk):
             cmd.extend(["-qemu", "-accel", "tcg,thread=multi"])
 
             self._log(
-                f"Khởi chạy QEMU/Emulator (API {api_level}, {self.cfg['cpu_cores']} nhân, {self.cfg['ram_mb']} MB, ramdisk={ramdisk_path.name})"
+                f"Khởi chạy trực tiếp qemu-system-aarch64.exe (API {api_level}, {self.cfg['cpu_cores']} nhân, {self.cfg['ram_mb']} MB, ramdisk={ramdisk_path.name})"
             )
             boot_log_path = DATA_DIR / "last_emulator_boot.log"
             recent_lines: deque[str] = deque(maxlen=60)
