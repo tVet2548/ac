@@ -1,0 +1,1623 @@
+#!/usr/bin/env python3
+"""
+PixelOS 17 Portable Desktop Launcher & Performance Control Center
+Zero-install portable GUI built for Intel Core i5-3475S + Intel HD 2500.
+Manages Android Emulator (ARM64 Ranchu), ADB post-boot mods, Scrcpy mirroring,
+Drag-and-Drop APK/APKS/XAPK installation, GSF ID extraction, and +10GB sparse expansion.
+"""
+from __future__ import annotations
+
+import ctypes
+from ctypes import wintypes
+import json
+import os
+from pathlib import Path
+import queue
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import tkinter as tk
+from tkinter import filedialog, messagebox
+import webbrowser
+import zipfile
+
+import customtkinter as ctk
+
+try:
+    import windnd  # type: ignore
+    HAS_WINDND = True
+except Exception:
+    HAS_WINDND = False
+
+
+# ==============================================================================
+# Portable Path Resolution & Persistent Config
+# ==============================================================================
+def get_base_dir() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent.parent
+
+
+BASE_DIR = get_base_dir()
+CONFIG_PATH = BASE_DIR / "config.json"
+EMULATOR_DIR = BASE_DIR / "emulator"
+EMULATOR_EXE = EMULATOR_DIR / "emulator.exe"
+ADB_EXE = EMULATOR_DIR / "platform-tools" / "adb.exe"
+ROM_DATA_DIR = BASE_DIR / "rom_data"
+AVD_DIR = BASE_DIR / "avd"
+DATA_DIR = BASE_DIR / "data"
+SCRCPY_EXE = BASE_DIR / "tools" / "scrcpy" / "scrcpy.exe"
+KSU_APK = BASE_DIR / "tools" / "apk" / "KernelSU.apk"
+SCREENSHOT_DIR = BASE_DIR / "screenshots"
+RECORDING_DIR = BASE_DIR / "recordings"
+EXPAND_PENDING_FLAG = ROM_DATA_DIR / ".expand_userdata_pending"
+
+HOST_CPU_MAX = max(1, os.cpu_count() or 4)
+DEFAULT_CORES = min(4, HOST_CPU_MAX)
+
+RESOLUTION_PRESETS: dict[str, tuple[int, int, int] | None] = {
+    "Native / Default": None,
+    "720x1600 (HD+ Siêu mượt)": (720, 1600, 320),
+    "1080x2400 (FHD+)": (1080, 2400, 420),
+    "1280x720 (Ngang / Tablet)": (1280, 720, 240),
+    "Custom": (1080, 2400, 420),
+}
+
+DEFAULT_CONFIG: dict = {
+    "cpu_cores": DEFAULT_CORES,
+    "ram_mb": 4096,
+    "resolution_preset": "Native / Default",
+    "custom_width": 1080,
+    "custom_height": 2400,
+    "custom_dpi": 420,
+    "root_mode": "ksu",
+    "ui_boost": True,
+    "watchdog_enabled": True,
+    "auto_scrcpy": True,
+    "scrcpy_no_audio": False,
+    "scrcpy_bitrate": "8M",
+    "scrcpy_max_fps": 60,
+}
+
+CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
+CREATE_NEW_CONSOLE = 0x00000010 if sys.platform == "win32" else 0
+
+
+def load_config() -> dict:
+    cfg = dict(DEFAULT_CONFIG)
+    if CONFIG_PATH.is_file():
+        try:
+            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                cfg.update(loaded)
+        except Exception:
+            pass
+    cfg["cpu_cores"] = max(1, min(HOST_CPU_MAX, int(cfg.get("cpu_cores", DEFAULT_CORES))))
+    cfg["ram_mb"] = max(2048, min(16384, int(cfg.get("ram_mb", 4096))))
+    return cfg
+
+
+def save_config(cfg: dict) -> None:
+    tmp_path = CONFIG_PATH.with_suffix(".tmp")
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, indent=2, ensure_ascii=False)
+        os.replace(tmp_path, CONFIG_PATH)
+    except Exception:
+        pass
+
+
+# ==============================================================================
+# Windows Job Object (Anti-Zombie Child Process Guard)
+# ==============================================================================
+class Win32JobGuard:
+    """Assigns spawned VM/Scrcpy processes to a Kill-On-Close Job Object on Windows."""
+
+    def __init__(self) -> None:
+        self.job_handle = None
+        if sys.platform != "win32":
+            return
+        try:
+            kernel32 = ctypes.windll.kernel32
+            self.job_handle = kernel32.CreateJobObjectW(None, None)
+            if not self.job_handle:
+                return
+
+            class JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+                _fields_ = [
+                    ("PerProcessUserTimeLimit", ctypes.c_int64),
+                    ("PerJobUserTimeLimit", ctypes.c_int64),
+                    ("LimitFlags", wintypes.DWORD),
+                    ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t),
+                    ("ActiveProcessLimit", wintypes.DWORD),
+                    ("Affinity", ctypes.c_size_t),
+                    ("PriorityClass", wintypes.DWORD),
+                    ("SchedulingClass", wintypes.DWORD),
+                ]
+
+            class IO_COUNTERS(ctypes.Structure):
+                _fields_ = [(name, ctypes.c_uint64) for name in (
+                    "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+                    "ReadTransferCount", "WriteTransferCount", "OtherTransferCount",
+                )]
+
+            class JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+                _fields_ = [
+                    ("BasicLimitInformation", JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                    ("IoInfo", IO_COUNTERS),
+                    ("ProcessMemoryLimit", ctypes.c_size_t),
+                    ("JobMemoryLimit", ctypes.c_size_t),
+                    ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                    ("PeakJobMemoryUsed", ctypes.c_size_t),
+                ]
+
+            info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+            info.BasicLimitInformation.LimitFlags = 0x00002000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            kernel32.SetInformationJobObject(
+                self.job_handle,
+                9,  # JobObjectExtendedLimitInformation
+                ctypes.byref(info),
+                ctypes.sizeof(info),
+            )
+        except Exception:
+            self.job_handle = None
+
+    def assign(self, proc: subprocess.Popen | None) -> None:
+        if sys.platform != "win32" or not self.job_handle or not proc:
+            return
+        try:
+            handle = getattr(proc, "_handle", None)
+            if handle:
+                ctypes.windll.kernel32.AssignProcessToJobObject(self.job_handle, int(handle))
+        except Exception:
+            pass
+
+    def close(self) -> None:
+        if sys.platform == "win32" and self.job_handle:
+            try:
+                ctypes.windll.kernel32.CloseHandle(self.job_handle)
+            except Exception:
+                pass
+            self.job_handle = None
+
+
+def set_ntfs_sparse_and_extend(file_path: Path, add_bytes: int) -> int:
+    """Marks file as NTFS sparse via Win32 DeviceIoControl and appends virtual bytes."""
+    if sys.platform == "win32":
+        GENERIC_WRITE = 0x40000000
+        OPEN_EXISTING = 3
+        FILE_ATTRIBUTE_NORMAL = 0x80
+        FSCTL_SET_SPARSE = 0x000900C4
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.CreateFileW(
+            str(file_path), GENERIC_WRITE, 0, None, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, None
+        )
+        if handle != wintypes.HANDLE(-1).value:
+            try:
+                bytes_ret = wintypes.DWORD(0)
+                kernel32.DeviceIoControl(
+                    handle, FSCTL_SET_SPARSE, None, 0, None, 0, ctypes.byref(bytes_ret), None
+                )
+            finally:
+                kernel32.CloseHandle(handle)
+
+    with open(file_path, "r+b") as f:
+        f.seek(0, os.SEEK_END)
+        current = f.tell()
+        target = current + add_bytes
+        f.truncate(target)
+        return target
+
+
+def kill_process_tree(pid: int) -> None:
+    if sys.platform == "win32":
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                creationflags=CREATE_NO_WINDOW,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+            )
+        except Exception:
+            pass
+
+
+def is_process_running_windows(image_name: str) -> bool:
+    if sys.platform != "win32":
+        return False
+    try:
+        res = subprocess.run(
+            ["tasklist", "/FI", f"IMAGENAME eq {image_name}", "/NH"],
+            creationflags=CREATE_NO_WINDOW,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        return image_name.lower() in (res.stdout or "").lower()
+    except Exception:
+        return False
+
+
+# ==============================================================================
+# Main Desktop Application
+# ==============================================================================
+class PixelOSLauncherApp(ctk.CTk):
+    def __init__(self) -> None:
+        super().__init__()
+        ctk.set_appearance_mode("dark")
+        ctk.set_default_color_theme("blue")
+
+        self.title("PixelOS 17 Portable — Control & Performance Studio")
+        self.geometry("1040x730")
+        self.minsize(920, 660)
+
+        self.cfg = load_config()
+        self.job_guard = Win32JobGuard()
+        self.ui_queue: queue.Queue = queue.Queue()
+
+        self.emulator_proc: subprocess.Popen | None = None
+        self.scrcpy_proc: subprocess.Popen | None = None
+        self.record_proc: subprocess.Popen | None = None
+
+        self.vm_state = "idle"  # idle | booting_kernel | starting_services | ready | stopping | error
+        self.boot_start_time: float | None = None
+        self.stop_requested = threading.Event()
+        self.apk_queue_items: list[dict] = []
+        self.apk_installing = False
+        self.nav_gesture_mode = True
+        self.is_recording = False
+
+        self._build_ui()
+        self._apply_config_to_ui()
+        self._schedule_ui_pump()
+        self._start_watchdog_thread()
+        self.protocol("WM_DELETE_WINDOW", self._on_app_close)
+
+    # --------------------------------------------------------------------------
+    # UI Construction
+    # --------------------------------------------------------------------------
+    def _build_ui(self) -> None:
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(1, weight=1)
+
+        # Header Strip
+        header = ctk.CTkFrame(self, corner_radius=0, height=56, fg_color="#0F172A")
+        header.grid(row=0, column=0, sticky="ew")
+        header.grid_columnconfigure(1, weight=1)
+
+        ctk.CTkLabel(
+            header,
+            text="PixelOS 17 Portable Studio",
+            font=ctk.CTkFont(family="Segoe UI", size=18, weight="bold"),
+            text_color="#F8FAFC",
+        ).grid(row=0, column=0, padx=18, pady=12, sticky="w")
+
+        self.root_path_label = ctk.CTkLabel(
+            header,
+            text=f"Root: {BASE_DIR}",
+            font=ctk.CTkFont(family="Consolas", size=11),
+            text_color="#94A3B8",
+        )
+        self.root_path_label.grid(row=0, column=1, padx=8, sticky="w")
+
+        self.header_action_btn = ctk.CTkButton(
+            header,
+            text="Khởi Chạy VM",
+            width=145,
+            height=34,
+            fg_color="#2563EB",
+            hover_color="#1D4ED8",
+            font=ctk.CTkFont(size=13, weight="bold"),
+            command=self._toggle_vm,
+        )
+        self.header_action_btn.grid(row=0, column=2, padx=18, pady=10, sticky="e")
+
+        # Main Tabview
+        self.tabview = ctk.CTkTabview(self, corner_radius=10)
+        self.tabview.grid(row=1, column=0, padx=14, pady=(10, 8), sticky="nsew")
+
+        self.tab_control = self.tabview.add("1. Điều Khiển & Hiệu Năng")
+        self.tab_apk = self.tabview.add("2. Cài Đặt APK (Kéo Thả)")
+        self.tab_tools = self.tabview.add("3. Tiện Ích & Độ Chế")
+
+        self._build_tab_control()
+        self._build_tab_apk()
+        self._build_tab_tools()
+
+        # Bottom Status & Boot Telemetry Bar
+        status_bar = ctk.CTkFrame(self, corner_radius=8, height=40, fg_color="#1E293B")
+        status_bar.grid(row=2, column=0, padx=14, pady=(0, 12), sticky="ew")
+        status_bar.grid_columnconfigure(1, weight=1)
+
+        self.status_badge = ctk.CTkLabel(
+            status_bar,
+            text="TRẠNG THÁI: SẴN SÀNG (IDLE)",
+            font=ctk.CTkFont(family="Consolas", size=12, weight="bold"),
+            text_color="#94A3B8",
+        )
+        self.status_badge.grid(row=0, column=0, padx=14, pady=8, sticky="w")
+
+        self.scrcpy_badge = ctk.CTkLabel(
+            status_bar,
+            text="Scrcpy: Chưa kết nối",
+            font=ctk.CTkFont(family="Consolas", size=12),
+            text_color="#94A3B8",
+        )
+        self.scrcpy_badge.grid(row=0, column=1, padx=12, pady=8, sticky="w")
+
+        self.boot_timer_label = ctk.CTkLabel(
+            status_bar,
+            text="Boot Timer: 00:00.0",
+            font=ctk.CTkFont(family="Consolas", size=12, weight="bold"),
+            text_color="#E2E8F0",
+        )
+        self.boot_timer_label.grid(row=0, column=2, padx=14, pady=8, sticky="e")
+
+    def _build_tab_control(self) -> None:
+        self.tab_control.grid_columnconfigure((0, 1), weight=1)
+        self.tab_control.grid_rowconfigure(2, weight=1)
+
+        # Left Panel: CPU, RAM, Resolution & DPI
+        hw_frame = ctk.CTkFrame(self.tab_control, corner_radius=10)
+        hw_frame.grid(row=0, column=0, padx=(6, 6), pady=6, sticky="nsew")
+        hw_frame.grid_columnconfigure(1, weight=1)
+
+        ctk.CTkLabel(
+            hw_frame,
+            text="Phần Cứng & Độ Phân Giải (i5-3475S)",
+            font=ctk.CTkFont(size=14, weight="bold"),
+        ).grid(row=0, column=0, columnspan=3, padx=14, pady=(12, 8), sticky="w")
+
+        # CPU Slider
+        ctk.CTkLabel(hw_frame, text="Số nhân CPU:").grid(row=1, column=0, padx=14, pady=6, sticky="w")
+        self.cpu_val_label = ctk.CTkLabel(hw_frame, text="4 nhân", font=ctk.CTkFont(family="Consolas", weight="bold"))
+        self.cpu_val_label.grid(row=1, column=2, padx=14, pady=6, sticky="e")
+        self.cpu_slider = ctk.CTkSlider(
+            hw_frame,
+            from_=1,
+            to=max(2, HOST_CPU_MAX),
+            number_of_steps=max(1, HOST_CPU_MAX - 1),
+            command=self._on_cpu_slider,
+        )
+        self.cpu_slider.grid(row=1, column=1, padx=8, pady=6, sticky="ew")
+
+        # RAM Slider
+        ctk.CTkLabel(hw_frame, text="Dung lượng RAM:").grid(row=2, column=0, padx=14, pady=6, sticky="w")
+        self.ram_val_label = ctk.CTkLabel(hw_frame, text="4096 MB", font=ctk.CTkFont(family="Consolas", weight="bold"))
+        self.ram_val_label.grid(row=2, column=2, padx=14, pady=6, sticky="e")
+        self.ram_slider = ctk.CTkSlider(
+            hw_frame,
+            from_=2048,
+            to=16384,
+            number_of_steps=28,
+            command=self._on_ram_slider,
+        )
+        self.ram_slider.grid(row=2, column=1, padx=8, pady=6, sticky="ew")
+
+        # Resolution & DPI Preset
+        ctk.CTkLabel(hw_frame, text="Độ phân giải:").grid(row=3, column=0, padx=14, pady=6, sticky="w")
+        self.res_menu = ctk.CTkOptionMenu(
+            hw_frame,
+            values=list(RESOLUTION_PRESETS.keys()),
+            command=self._on_res_preset_change,
+        )
+        self.res_menu.grid(row=3, column=1, columnspan=2, padx=(8, 14), pady=6, sticky="ew")
+
+        # Custom W x H + DPI row
+        custom_row = ctk.CTkFrame(hw_frame, fg_color="transparent")
+        custom_row.grid(row=4, column=0, columnspan=3, padx=14, pady=(4, 10), sticky="ew")
+        custom_row.grid_columnconfigure((0, 1, 2), weight=1)
+
+        self.width_entry = ctk.CTkEntry(custom_row, placeholder_text="Width", width=74)
+        self.width_entry.grid(row=0, column=0, padx=(0, 4), sticky="ew")
+        self.height_entry = ctk.CTkEntry(custom_row, placeholder_text="Height", width=74)
+        self.height_entry.grid(row=0, column=1, padx=4, sticky="ew")
+        self.dpi_entry = ctk.CTkEntry(custom_row, placeholder_text="DPI", width=66)
+        self.dpi_entry.grid(row=0, column=2, padx=4, sticky="ew")
+
+        ctk.CTkButton(
+            custom_row, text="Áp dụng ADB", width=95, command=self._apply_resolution_live
+        ).grid(row=0, column=3, padx=4)
+        ctk.CTkButton(
+            custom_row,
+            text="Reset Gốc",
+            width=82,
+            fg_color="#475569",
+            hover_color="#334155",
+            command=self._reset_resolution_default,
+        ).grid(row=0, column=4, padx=(4, 0))
+
+        # Right Panel: Root Mode & Turbo Tweaks
+        mod_frame = ctk.CTkFrame(self.tab_control, corner_radius=10)
+        mod_frame.grid(row=0, column=1, padx=(6, 6), pady=6, sticky="nsew")
+        mod_frame.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(
+            mod_frame,
+            text="Chế Độ Root & Vũ Khí Độ Mượt (HD 2500)",
+            font=ctk.CTkFont(size=14, weight="bold"),
+        ).grid(row=0, column=0, padx=14, pady=(12, 8), sticky="w")
+
+        self.root_switch = ctk.CTkSegmentedButton(
+            mod_frame,
+            values=["Boot với KernelSU (Rooted)", "Boot Thường (Stock / No-KSU)"],
+            command=self._on_root_mode_change,
+        )
+        self.root_switch.grid(row=1, column=0, padx=14, pady=(2, 10), sticky="ew")
+
+        self.ui_boost_var = tk.BooleanVar(value=True)
+        self.watchdog_var = tk.BooleanVar(value=True)
+        self.auto_scrcpy_var = tk.BooleanVar(value=True)
+        self.no_audio_var = tk.BooleanVar(value=False)
+
+        ctk.CTkSwitch(
+            mod_frame,
+            text="Siêu Mượt (Anim 0.25x, Tắt Blur, Fixed Performance)",
+            variable=self.ui_boost_var,
+            command=self._sync_ui_to_config,
+        ).grid(row=2, column=0, padx=14, pady=4, sticky="w")
+
+        ctk.CTkSwitch(
+            mod_frame,
+            text="Chống Treo & Watchdog (Giám sát QEMU + Scrcpy)",
+            variable=self.watchdog_var,
+            command=self._sync_ui_to_config,
+        ).grid(row=3, column=0, padx=14, pady=4, sticky="w")
+
+        ctk.CTkSwitch(
+            mod_frame,
+            text="Tự mở Scrcpy Direct3D H.264 ngay khi boot xong",
+            variable=self.auto_scrcpy_var,
+            command=self._sync_ui_to_config,
+        ).grid(row=4, column=0, padx=14, pady=4, sticky="w")
+
+        ctk.CTkSwitch(
+            mod_frame,
+            text="Tắt âm thanh Scrcpy (--no-audio) để giảm tải CPU",
+            variable=self.no_audio_var,
+            command=self._sync_ui_to_config,
+        ).grid(row=5, column=0, padx=14, pady=(4, 12), sticky="w")
+
+        # Quick Scrcpy & Capture Bar
+        action_bar = ctk.CTkFrame(self.tab_control, corner_radius=10)
+        action_bar.grid(row=1, column=0, columnspan=2, padx=6, pady=4, sticky="ew")
+
+        self.btn_reopen_scrcpy = ctk.CTkButton(
+            action_bar, text="Mở lại Scrcpy", width=130, command=self._launch_scrcpy_async
+        )
+        self.btn_reopen_scrcpy.pack(side="left", padx=(12, 6), pady=10)
+
+        self.btn_screenshot = ctk.CTkButton(
+            action_bar,
+            text="Chụp Ảnh Màn Hình",
+            width=145,
+            fg_color="#0EA5E9",
+            hover_color="#0284C7",
+            command=self._take_screenshot_async,
+        )
+        self.btn_screenshot.pack(side="left", padx=6, pady=10)
+
+        self.btn_record = ctk.CTkButton(
+            action_bar,
+            text="Quay Video (MP4)",
+            width=140,
+            fg_color="#475569",
+            hover_color="#334155",
+            command=self._toggle_recording_async,
+        )
+        self.btn_record.pack(side="left", padx=6, pady=10)
+
+        ctk.CTkLabel(
+            action_bar,
+            text="Cố định: -gpu angle_indirect (DX11) · -no-boot-anim · -qt-hide-window · TCG multi",
+            font=ctk.CTkFont(family="Consolas", size=11),
+            text_color="#94A3B8",
+        ).pack(side="right", padx=14)
+
+        # Live Telemetry Console
+        self.console_box = ctk.CTkTextbox(
+            self.tab_control,
+            font=ctk.CTkFont(family="Consolas", size=12),
+            activate_scrollbars=True,
+        )
+        self.console_box.grid(row=2, column=0, columnspan=2, padx=6, pady=(6, 4), sticky="nsew")
+        self._log("PixelOS 17 Portable Studio đã sẵn sàng. Luôn giữ ổn định cho i5-3475S + Intel HD 2500.")
+
+    def _build_tab_apk(self) -> None:
+        self.tab_apk.grid_columnconfigure(0, weight=1)
+        self.tab_apk.grid_rowconfigure(1, weight=1)
+
+        self.drop_zone = ctk.CTkFrame(
+            self.tab_apk,
+            height=135,
+            corner_radius=12,
+            border_width=2,
+            border_color="#3B82F6",
+            fg_color="#0F172A",
+        )
+        self.drop_zone.grid(row=0, column=0, padx=8, pady=(8, 6), sticky="ew")
+        self.drop_zone.grid_propagate(False)
+        self.drop_zone.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(
+            self.drop_zone,
+            text="Kéo thả file .APK / .APKS / .XAPK từ Windows Explorer vào đây",
+            font=ctk.CTkFont(size=15, weight="bold"),
+            text_color="#F8FAFC",
+        ).grid(row=0, column=0, pady=(24, 4))
+
+        ctk.CTkLabel(
+            self.drop_zone,
+            text="Hỗ trợ tự giải nén split APKs (.apks / .xapk) và cài hàng loạt qua adb install-multiple",
+            font=ctk.CTkFont(size=12),
+            text_color="#94A3B8",
+        ).grid(row=1, column=0, pady=(0, 10))
+
+        btn_row = ctk.CTkFrame(self.drop_zone, fg_color="transparent")
+        btn_row.grid(row=2, column=0, pady=(0, 12))
+        ctk.CTkButton(btn_row, text="Chọn file APK / XAPK...", command=self._browse_apks).pack(side="left", padx=6)
+        ctk.CTkButton(
+            btn_row,
+            text="Xóa danh sách xong",
+            fg_color="#475569",
+            hover_color="#334155",
+            command=self._clear_done_apks,
+        ).pack(side="left", padx=6)
+
+        if HAS_WINDND and sys.platform == "win32":
+            try:
+                windnd.hook_dropfiles(self, func=self._on_windnd_drop)
+            except Exception as exc:
+                self._log(f"[WARN] Không thể móc windnd vào cửa sổ: {exc}")
+
+        self.apk_progress = ctk.CTkProgressBar(self.tab_apk)
+        self.apk_progress.set(0)
+        self.apk_progress.grid(row=2, column=0, padx=8, pady=(4, 6), sticky="ew")
+
+        self.apk_log_box = ctk.CTkTextbox(self.tab_apk, font=ctk.CTkFont(family="Consolas", size=12))
+        self.apk_log_box.grid(row=1, column=0, padx=8, pady=6, sticky="nsew")
+
+    def _build_tab_tools(self) -> None:
+        self.tab_tools.grid_columnconfigure((0, 1), weight=1)
+        self.tab_tools.grid_rowconfigure(1, weight=1)
+
+        # Card 1: GSF ID Extractor
+        gsf_card = ctk.CTkFrame(self.tab_tools, corner_radius=10)
+        gsf_card.grid(row=0, column=0, padx=6, pady=6, sticky="nsew")
+        gsf_card.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(
+            gsf_card,
+            text="Google Services Framework ID (GSF ID)",
+            font=ctk.CTkFont(size=14, weight="bold"),
+        ).grid(row=0, column=0, padx=14, pady=(12, 4), sticky="w")
+        ctk.CTkLabel(
+            gsf_card,
+            text="Trích xuất ID qua content query hoặc fallback đọc gservices.db để đăng ký Google Uncertified.",
+            font=ctk.CTkFont(size=12),
+            text_color="#94A3B8",
+            wraplength=420,
+            justify="left",
+        ).grid(row=1, column=0, padx=14, pady=(0, 8), sticky="w")
+
+        self.gsf_entry = ctk.CTkEntry(
+            gsf_card,
+            placeholder_text="Nhấn 'Lấy GSF ID' khi máy ảo đã boot...",
+            font=ctk.CTkFont(family="Consolas", size=13),
+        )
+        self.gsf_entry.grid(row=2, column=0, padx=14, pady=6, sticky="ew")
+
+        gsf_btns = ctk.CTkFrame(gsf_card, fg_color="transparent")
+        gsf_btns.grid(row=3, column=0, padx=14, pady=(4, 14), sticky="ew")
+        ctk.CTkButton(gsf_btns, text="Lấy GSF ID", width=115, command=self._fetch_gsf_id_async).pack(side="left", padx=(0, 6))
+        ctk.CTkButton(gsf_btns, text="Copy ID", width=95, command=self._copy_gsf_id).pack(side="left", padx=6)
+        ctk.CTkButton(
+            gsf_btns,
+            text="Trang Đăng Ký Google",
+            width=165,
+            fg_color="#0EA5E9",
+            hover_color="#0284C7",
+            command=lambda: webbrowser.open("https://www.google.com/android/uncertified"),
+        ).pack(side="left", padx=6)
+
+        # Card 2: +10GB Sparse Userdata Expansion
+        disk_card = ctk.CTkFrame(self.tab_tools, corner_radius=10)
+        disk_card.grid(row=0, column=1, padx=6, pady=6, sticky="nsew")
+        disk_card.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(
+            disk_card,
+            text="Mở Rộng Bộ Nhớ (+10GB Userspace Sparse)",
+            font=ctk.CTkFont(size=14, weight="bold"),
+        ).grid(row=0, column=0, padx=14, pady=(12, 4), sticky="w")
+        ctk.CTkLabel(
+            disk_card,
+            text="Nới rộng userdata.img dạng NTFS sparse (+10GB ảo, không tốn ổ cứng thật) và tự resize2fs bảo toàn 100% dữ liệu ở lần boot tới.",
+            font=ctk.CTkFont(size=12),
+            text_color="#94A3B8",
+            wraplength=420,
+            justify="left",
+        ).grid(row=1, column=0, padx=14, pady=(0, 8), sticky="w")
+
+        self.userdata_info_label = ctk.CTkLabel(
+            disk_card,
+            text=self._describe_userdata(),
+            font=ctk.CTkFont(family="Consolas", size=12),
+            text_color="#E2E8F0",
+        )
+        self.userdata_info_label.grid(row=2, column=0, padx=14, pady=6, sticky="w")
+
+        ctk.CTkButton(
+            disk_card,
+            text="Mở Rộng +10GB Userspace Ngay",
+            fg_color="#D97706",
+            hover_color="#B45309",
+            command=self._expand_userdata_10gb,
+        ).grid(row=3, column=0, padx=14, pady=(4, 14), sticky="w")
+
+        # Card 3: Dev Bonus Practical Tweaks
+        bonus_card = ctk.CTkFrame(self.tab_tools, corner_radius=10)
+        bonus_card.grid(row=1, column=0, columnspan=2, padx=6, pady=6, sticky="nsew")
+        bonus_card.grid_columnconfigure((0, 1), weight=1)
+
+        ctk.CTkLabel(
+            bonus_card,
+            text="Khu Vực Sáng Tạo Của Dev — Tiện Ích Thực Chiến GSI",
+            font=ctk.CTkFont(size=14, weight="bold"),
+        ).grid(row=0, column=0, columnspan=2, padx=14, pady=(12, 8), sticky="w")
+
+        ctk.CTkButton(
+            bonus_card,
+            text="Mở ADB Shell Nhanh (Console Riêng)",
+            height=40,
+            command=self._open_adb_shell_console,
+        ).grid(row=1, column=0, padx=14, pady=8, sticky="ew")
+
+        ctk.CTkButton(
+            bonus_card,
+            text="Gửi File PC -> /sdcard/Download",
+            height=40,
+            command=self._push_file_to_download_async,
+        ).grid(row=1, column=1, padx=14, pady=8, sticky="ew")
+
+        ctk.CTkButton(
+            bonus_card,
+            text="Dọn Dẹp RAM Máy Ảo Tức Thì (Trim + Drop Caches)",
+            height=40,
+            fg_color="#059669",
+            hover_color="#047857",
+            command=self._flush_vm_ram_async,
+        ).grid(row=2, column=0, padx=14, pady=8, sticky="ew")
+
+        ctk.CTkButton(
+            bonus_card,
+            text="Đổi Thanh Điều Hướng (Cử Chỉ <-> 3 Nút)",
+            height=40,
+            fg_color="#475569",
+            hover_color="#334155",
+            command=self._toggle_nav_bar_async,
+        ).grid(row=2, column=1, padx=14, pady=8, sticky="ew")
+
+    # --------------------------------------------------------------------------
+    # Config & UI Binding
+    # --------------------------------------------------------------------------
+    def _apply_config_to_ui(self) -> None:
+        self.cpu_slider.set(self.cfg["cpu_cores"])
+        self.cpu_val_label.configure(text=f"{self.cfg['cpu_cores']} nhân")
+        self.ram_slider.set(self.cfg["ram_mb"])
+        self.ram_val_label.configure(text=f"{self.cfg['ram_mb']} MB")
+
+        preset = self.cfg.get("resolution_preset", "Native / Default")
+        if preset not in RESOLUTION_PRESETS:
+            preset = "Native / Default"
+        self.res_menu.set(preset)
+        self._populate_res_entries(
+            self.cfg.get("custom_width", 1080),
+            self.cfg.get("custom_height", 2400),
+            self.cfg.get("custom_dpi", 420),
+        )
+
+        root_label = (
+            "Boot với KernelSU (Rooted)"
+            if self.cfg.get("root_mode", "ksu") == "ksu"
+            else "Boot Thường (Stock / No-KSU)"
+        )
+        self.root_switch.set(root_label)
+        self.ui_boost_var.set(bool(self.cfg.get("ui_boost", True)))
+        self.watchdog_var.set(bool(self.cfg.get("watchdog_enabled", True)))
+        self.auto_scrcpy_var.set(bool(self.cfg.get("auto_scrcpy", True)))
+        self.no_audio_var.set(bool(self.cfg.get("scrcpy_no_audio", False)))
+
+    def _populate_res_entries(self, w: int, h: int, dpi: int) -> None:
+        for entry, val in ((self.width_entry, w), (self.height_entry, h), (self.dpi_entry, dpi)):
+            entry.delete(0, "end")
+            entry.insert(0, str(val))
+
+    def _sync_ui_to_config(self) -> None:
+        self.cfg["ui_boost"] = bool(self.ui_boost_var.get())
+        self.cfg["watchdog_enabled"] = bool(self.watchdog_var.get())
+        self.cfg["auto_scrcpy"] = bool(self.auto_scrcpy_var.get())
+        self.cfg["scrcpy_no_audio"] = bool(self.no_audio_var.get())
+        try:
+            self.cfg["custom_width"] = max(320, int(self.width_entry.get().strip()))
+            self.cfg["custom_height"] = max(480, int(self.height_entry.get().strip()))
+            self.cfg["custom_dpi"] = max(120, int(self.dpi_entry.get().strip()))
+        except ValueError:
+            pass
+        save_config(self.cfg)
+
+    def _on_cpu_slider(self, value: float) -> None:
+        cores = max(1, min(HOST_CPU_MAX, round(value)))
+        self.cfg["cpu_cores"] = cores
+        self.cpu_val_label.configure(text=f"{cores} nhân")
+        save_config(self.cfg)
+
+    def _on_ram_slider(self, value: float) -> None:
+        ram = max(2048, min(16384, round(value / 512) * 512))
+        self.cfg["ram_mb"] = ram
+        self.ram_val_label.configure(text=f"{ram} MB")
+        save_config(self.cfg)
+
+    def _on_res_preset_change(self, choice: str) -> None:
+        self.cfg["resolution_preset"] = choice
+        dims = RESOLUTION_PRESETS.get(choice)
+        if dims is not None:
+            self._populate_res_entries(*dims)
+            self.cfg["custom_width"], self.cfg["custom_height"], self.cfg["custom_dpi"] = dims
+        save_config(self.cfg)
+
+    def _on_root_mode_change(self, choice: str) -> None:
+        self.cfg["root_mode"] = "ksu" if "KernelSU" in choice else "stock"
+        save_config(self.cfg)
+        self._log(f"Đã chuyển chế độ boot sang: {choice}")
+
+    # --------------------------------------------------------------------------
+    # Thread-Safe Logging & Status Queue
+    # --------------------------------------------------------------------------
+    def _log(self, msg: str) -> None:
+        stamp = time.strftime("%H:%M:%S")
+        self.ui_queue.put(("log", f"[{stamp}] {msg}"))
+
+    def _apk_log(self, msg: str) -> None:
+        stamp = time.strftime("%H:%M:%S")
+        self.ui_queue.put(("apk_log", f"[{stamp}] {msg}"))
+
+    def _set_state(self, state: str, label: str, color: str = "#94A3B8") -> None:
+        self.vm_state = state
+        self.ui_queue.put(("status", (label, color)))
+
+    def _schedule_ui_pump(self) -> None:
+        while True:
+            try:
+                kind, payload = self.ui_queue.get_nowait()
+            except queue.Empty:
+                break
+            if kind == "log":
+                self.console_box.insert("end", payload + "\n")
+                self.console_box.see("end")
+            elif kind == "apk_log":
+                self.apk_log_box.insert("end", payload + "\n")
+                self.apk_log_box.see("end")
+            elif kind == "status":
+                text, color = payload
+                self.status_badge.configure(text=text, text_color=color)
+            elif kind == "scrcpy_status":
+                text, color = payload
+                self.scrcpy_badge.configure(text=text, text_color=color)
+            elif kind == "gsf":
+                self.gsf_entry.delete(0, "end")
+                self.gsf_entry.insert(0, payload)
+            elif kind == "userdata_refresh":
+                self.userdata_info_label.configure(text=self._describe_userdata())
+            elif kind == "apk_progress":
+                self.apk_progress.set(payload)
+            elif kind == "btn_state":
+                text, fg, hover = payload
+                self.header_action_btn.configure(text=text, fg_color=fg, hover_color=hover)
+
+        # Update boot timer smoothly while booting
+        if self.boot_start_time is not None and self.vm_state in ("booting_kernel", "starting_services"):
+            elapsed = time.monotonic() - self.boot_start_time
+            mins, secs = divmod(elapsed, 60)
+            self.boot_timer_label.configure(text=f"Boot Timer: {int(mins):02d}:{secs:04.1f}")
+
+        self.after(150, self._schedule_ui_pump)
+
+    # --------------------------------------------------------------------------
+    # ADB Helpers (Non-Blocking Safe Wrappers)
+    # --------------------------------------------------------------------------
+    def _run_adb(self, args: list[str], timeout: int = 20) -> subprocess.CompletedProcess:
+        if not ADB_EXE.is_file():
+            raise FileNotFoundError(f"Không tìm thấy adb.exe tại {ADB_EXE}")
+        return subprocess.run(
+            [str(ADB_EXE), *args],
+            creationflags=CREATE_NO_WINDOW,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+
+    def _ensure_avd_files(self, w: int, h: int, dpi: int) -> None:
+        (AVD_DIR / "PixelOS17.avd").mkdir(parents=True, exist_ok=True)
+        (DATA_DIR / ".android").mkdir(parents=True, exist_ok=True)
+
+        with open(AVD_DIR / "PixelOS17.ini", "w", encoding="utf-8") as f:
+            f.write(
+                "avd.ini.encoding=UTF-8\n"
+                f"path={AVD_DIR / 'PixelOS17.avd'}\n"
+                "path.rel=avd/PixelOS17.avd\n"
+                "target=android-35\n"
+            )
+
+        with open(AVD_DIR / "PixelOS17.avd" / "config.ini", "w", encoding="utf-8") as f:
+            f.write(
+                "AvdId=PixelOS17\n"
+                "abi.type=arm64-v8a\n"
+                "avd.ini.displayname=PixelOS 17 Portable\n"
+                "avd.ini.encoding=UTF-8\n"
+                "disk.dataPartition.size=8192M\n"
+                "hw.accelerometer=yes\n"
+                "hw.audioInput=yes\n"
+                "hw.battery=yes\n"
+                "hw.camera.back=emulated\n"
+                "hw.camera.front=emulated\n"
+                "hw.cpu.arch=arm64\n"
+                f"hw.cpu.ncore={self.cfg['cpu_cores']}\n"
+                "hw.dPad=no\n"
+                "hw.device.name=pixel_7\n"
+                "hw.gps=yes\n"
+                "hw.gpu.enabled=yes\n"
+                "hw.gpu.mode=angle_indirect\n"
+                "hw.initialOrientation=Portrait\n"
+                "hw.keyboard=yes\n"
+                f"hw.lcd.density={dpi}\n"
+                f"hw.lcd.height={h}\n"
+                f"hw.lcd.width={w}\n"
+                "hw.mainKeys=no\n"
+                f"hw.ramSize={self.cfg['ram_mb']}\n"
+                "hw.sdCard=no\n"
+                "hw.sensors.orientation=yes\n"
+                "hw.sensors.proximity=yes\n"
+                "runtime.network.latency=none\n"
+                "runtime.network.speed=full\n"
+                "showDeviceFrame=no\n"
+                "skin.dynamic=yes\n"
+                "vm.heapSize=512\n"
+            )
+
+    # --------------------------------------------------------------------------
+    # VM Lifecycle (Launch, Boot Monitor, Post-Boot Mods, Watchdog, Clean Stop)
+    # --------------------------------------------------------------------------
+    def _toggle_vm(self) -> None:
+        if self.vm_state == "idle" or self.vm_state == "error":
+            self._start_vm_async()
+        elif self.vm_state != "stopping":
+            self._stop_vm_async()
+
+    def _start_vm_async(self) -> None:
+        self._sync_ui_to_config()
+
+        missing = [
+            p for p in (
+                EMULATOR_EXE,
+                ADB_EXE,
+                ROM_DATA_DIR / "kernel-ranchu",
+                ROM_DATA_DIR / "system.img",
+                ROM_DATA_DIR / "vendor.img",
+                ROM_DATA_DIR / "userdata.img",
+            )
+            if not p.is_file()
+        ]
+        if missing:
+            messagebox.showerror(
+                "Thiếu file thành phần",
+                "Không tìm thấy các file bắt buộc:\n" + "\n".join(str(m) for m in missing),
+            )
+            return
+
+        use_ksu = self.cfg.get("root_mode", "ksu") == "ksu"
+        pending_expand = EXPAND_PENDING_FLAG.is_file()
+        if pending_expand and not use_ksu:
+            use_ksu = True
+            self._log(
+                "[STORAGE] Phát hiện yêu cầu mở rộng +10GB chờ xử lý: tạm chuyển 1 lần sang ramdisk_ksu.img để chạy resize2fs an toàn."
+            )
+
+        ramdisk_path = ROM_DATA_DIR / ("ramdisk_ksu.img" if use_ksu else "ramdisk_stock.img")
+        if not ramdisk_path.is_file():
+            fallback = ROM_DATA_DIR / "ramdisk.img"
+            if fallback.is_file():
+                ramdisk_path = fallback
+            else:
+                messagebox.showerror("Thiếu Ramdisk", f"Không tìm thấy {ramdisk_path}")
+                return
+
+        preset = self.cfg.get("resolution_preset", "Native / Default")
+        dims = RESOLUTION_PRESETS.get(preset)
+        if dims is not None:
+            w, h, dpi = dims
+        else:
+            w = int(self.cfg.get("custom_width", 1080))
+            h = int(self.cfg.get("custom_height", 2400))
+            dpi = int(self.cfg.get("custom_dpi", 420))
+
+        self._ensure_avd_files(w, h, dpi)
+
+        self.stop_requested.clear()
+        self.boot_start_time = time.monotonic()
+        self.ui_queue.put(("btn_state", ("Dừng VM", "#DC2626", "#B91C1C")))
+        self._set_state("booting_kernel", "TRẠNG THÁI: ĐANG BOOT KERNEL...", "#F59E0B")
+
+        threading.Thread(
+            target=self._vm_worker,
+            args=(ramdisk_path, use_ksu, pending_expand, preset, w, h, dpi),
+            daemon=True,
+        ).start()
+
+    def _vm_worker(
+        self,
+        ramdisk_path: Path,
+        use_ksu: bool,
+        pending_expand: bool,
+        preset: str,
+        w: int,
+        h: int,
+        dpi: int,
+    ) -> None:
+        try:
+            env = os.environ.copy()
+            env["ANDROID_SDK_HOME"] = str(DATA_DIR)
+            env["ANDROID_AVD_HOME"] = str(AVD_DIR)
+            env["ANDROID_EMULATOR_HOME"] = str(DATA_DIR / ".android")
+
+            cmd = [
+                str(EMULATOR_EXE),
+                "-avd", "PixelOS17",
+                "-sysdir", str(ROM_DATA_DIR),
+                "-kernel", str(ROM_DATA_DIR / "kernel-ranchu"),
+                "-ramdisk", str(ramdisk_path),
+                "-system", str(ROM_DATA_DIR / "system.img"),
+                "-vendor", str(ROM_DATA_DIR / "vendor.img"),
+                "-data", str(ROM_DATA_DIR / "userdata.img"),
+                "-cores", str(self.cfg["cpu_cores"]),
+                "-memory", str(self.cfg["ram_mb"]),
+                "-gpu", "angle_indirect",
+                "-no-snapshot",
+                "-no-boot-anim",
+                "-qt-hide-window",
+            ]
+            if preset != "Native / Default":
+                cmd.extend(["-skin", f"{w}x{h}"])
+            cmd.extend(["-qemu", "-accel", "tcg,thread=multi"])
+
+            self._log(
+                f"Khởi chạy QEMU/Emulator ({self.cfg['cpu_cores']} nhân, {self.cfg['ram_mb']} MB, ramdisk={ramdisk_path.name})"
+            )
+            self.emulator_proc = subprocess.Popen(
+                cmd,
+                cwd=str(EMULATOR_DIR),
+                env=env,
+                creationflags=CREATE_NO_WINDOW,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                errors="replace",
+            )
+            self.job_guard.assign(self.emulator_proc)
+
+            # Wait for ADB device & track boot stages
+            adb_ready = False
+            for _ in range(120):
+                if self.stop_requested.is_set():
+                    return
+                if self.emulator_proc.poll() is not None:
+                    err = (self.emulator_proc.stderr.read() if self.emulator_proc.stderr else "").strip()
+                    raise RuntimeError(f"Emulator thoát sớm (code={self.emulator_proc.returncode}): {err[-400:]}")
+                res = self._run_adb(["get-state"], timeout=4)
+                if res.returncode == 0 and "device" in res.stdout:
+                    adb_ready = True
+                    break
+                time.sleep(1.0)
+
+            if not adb_ready:
+                raise RuntimeError("Hết thời gian chờ ADB nhận diện thiết bị ảo.")
+
+            self._set_state("starting_services", "TRẠNG THÁI: ĐANG KHỞI ĐỘNG ANDROID SERVICES...", "#38BDF8")
+            self._log("ADB đã kết nối. Đang chờ sys.boot_completed=1...")
+
+            booted = False
+            for _ in range(240):
+                if self.stop_requested.is_set() or (self.emulator_proc and self.emulator_proc.poll() is not None):
+                    return
+                res = self._run_adb(["shell", "getprop", "sys.boot_completed"], timeout=5)
+                if res.returncode == 0 and res.stdout.strip() == "1":
+                    booted = True
+                    break
+                time.sleep(1.5)
+
+            if not booted:
+                raise RuntimeError("Android không hoàn tất boot trong thời gian quy định.")
+
+            elapsed = time.monotonic() - (self.boot_start_time or time.monotonic())
+            self._log(f"Boot hoàn tất sau {elapsed:.1f} giây!")
+            self._set_state("ready", f"TRẠNG THÁI: SẴN SÀNG ({elapsed:.1f}s)", "#22C55E")
+
+            # Execute Post-Boot Automations
+            if pending_expand:
+                self._perform_online_userdata_resize()
+
+            if use_ksu and KSU_APK.is_file():
+                pm_check = self._run_adb(["shell", "pm", "path", "me.weishu.kernelsu"], timeout=10)
+                if "package:" not in pm_check.stdout:
+                    self._log("Đang cài đặt KernelSU Manager (tools/apk/KernelSU.apk)...")
+                    inst = self._run_adb(["install", "-r", "-d", str(KSU_APK)], timeout=60)
+                    self._log("Cài KernelSU.apk: " + ("Thành công" if inst.returncode == 0 else inst.stderr.strip()))
+
+            if preset != "Native / Default":
+                self._run_adb(["shell", "wm", "size", f"{w}x{h}"], timeout=10)
+                self._run_adb(["shell", "wm", "density", str(dpi)], timeout=10)
+                self._log(f"Đã áp dụng độ phân giải {w}x{h} @ {dpi} DPI.")
+
+            if self.cfg.get("ui_boost", True):
+                self._apply_ui_boost()
+
+            if self.cfg.get("auto_scrcpy", True):
+                self._launch_scrcpy_worker()
+
+        except Exception as exc:
+            self._log(f"[LỖI VM] {exc}")
+            self._set_state("error", "TRẠNG THÁI: LỖI KHỞI CHẠY", "#EF4444")
+            self.ui_queue.put(("btn_state", ("Khởi Chạy VM", "#2563EB", "#1D4ED8")))
+
+    def _apply_ui_boost(self) -> None:
+        cmds = [
+            ["shell", "settings", "put", "global", "window_animation_scale", "0.25"],
+            ["shell", "settings", "put", "global", "transition_animation_scale", "0.25"],
+            ["shell", "settings", "put", "global", "animator_duration_scale", "0.25"],
+            ["shell", "settings", "put", "global", "disable_window_blurs", "1"],
+            ["shell", "cmd", "power", "set-fixed-performance-mode-enabled", "true"],
+            ["shell", "am", "kill-all"],
+        ]
+        for c in cmds:
+            try:
+                self._run_adb(c, timeout=8)
+            except Exception:
+                pass
+        self._log("[UI BOOST] Đã bật tối ưu cân bằng: anim 0.25x, tắt blur, fixed performance mode.")
+
+    def _perform_online_userdata_resize(self) -> None:
+        try:
+            self._log("[STORAGE] Đang tìm block device của /data để chạy resize2fs...")
+            df_res = self._run_adb(["shell", "df", "-P", "/data"], timeout=10)
+            lines = [ln.strip() for ln in df_res.stdout.splitlines() if ln.strip()]
+            dev_path = None
+            for ln in lines[1:]:
+                parts = ln.split()
+                if parts and parts[0].startswith("/dev/"):
+                    dev_path = parts[0]
+                    break
+            if not dev_path:
+                raise RuntimeError(f"Không xác định được block device từ df /data: {df_res.stdout}")
+
+            res = self._run_adb(["shell", "su", "-c", f"resize2fs {dev_path}"], timeout=90)
+            if res.returncode == 0:
+                if EXPAND_PENDING_FLAG.is_file():
+                    EXPAND_PENDING_FLAG.unlink()
+                self._log(f"[STORAGE] resize2fs {dev_path} thành công! Đã nhận đủ +10GB bảo toàn dữ liệu.")
+                self.ui_queue.put(("userdata_refresh", None))
+            else:
+                self._log(f"[STORAGE] resize2fs thất bại (cần cấp quyền su cho shell hoặc kiểm tra root): {res.stderr.strip()}")
+        except Exception as exc:
+            self._log(f"[STORAGE] Lỗi mở rộng phân vùng /data: {exc}")
+
+    def _launch_scrcpy_async(self) -> None:
+        threading.Thread(target=self._launch_scrcpy_worker, daemon=True).start()
+
+    def _launch_scrcpy_worker(self) -> None:
+        if not SCRCPY_EXE.is_file():
+            self._log(f"[SCRCPY] Không tìm thấy {SCRCPY_EXE}. Hãy chạy workflow build-launcher hoặc chép tools/scrcpy/.")
+            return
+        if self.scrcpy_proc and self.scrcpy_proc.poll() is None:
+            self._log("[SCRCPY] Cửa sổ Scrcpy đang chạy sẵn.")
+            return
+
+        env = os.environ.copy()
+        env["ADB"] = str(ADB_EXE)
+        cmd = [
+            str(SCRCPY_EXE),
+            "--video-codec=h264",
+            f"--max-fps={self.cfg.get('scrcpy_max_fps', 60)}",
+            f"--video-bit-rate={self.cfg.get('scrcpy_bitrate', '8M')}",
+            "--render-driver=direct3d",
+            "--window-title=PixelOS 17 Portable (DX11)",
+        ]
+        if self.cfg.get("scrcpy_no_audio", False):
+            cmd.append("--no-audio")
+
+        try:
+            self.scrcpy_proc = subprocess.Popen(
+                cmd,
+                cwd=str(SCRCPY_EXE.parent),
+                env=env,
+                creationflags=CREATE_NO_WINDOW,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                errors="replace",
+            )
+            self.job_guard.assign(self.scrcpy_proc)
+            self.ui_queue.put(("scrcpy_status", ("Scrcpy: Đang kết nối (Direct3D H.264)", "#22C55E")))
+            self._log("Đã mở Scrcpy tối ưu cho Intel HD 2500 (--render-driver=direct3d --video-codec=h264).")
+        except Exception as exc:
+            self._log(f"[SCRCPY] Lỗi khởi chạy: {exc}")
+
+    def _stop_vm_async(self) -> None:
+        self.stop_requested.set()
+        self._set_state("stopping", "TRẠNG THÁI: ĐANG DỪNG MÁY ẢO...", "#F59E0B")
+        threading.Thread(target=self._stop_vm_worker, daemon=True).start()
+
+    def _stop_vm_worker(self) -> None:
+        for proc in (self.record_proc, self.scrcpy_proc):
+            if proc and proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=3)
+                except Exception:
+                    kill_process_tree(proc.pid)
+
+        self.is_recording = False
+        self.scrcpy_proc = None
+        self.record_proc = None
+
+        try:
+            if ADB_EXE.is_file():
+                self._run_adb(["emu", "kill"], timeout=6)
+        except Exception:
+            pass
+
+        if self.emulator_proc:
+            try:
+                self.emulator_proc.wait(timeout=6)
+            except Exception:
+                kill_process_tree(self.emulator_proc.pid)
+        self.emulator_proc = None
+
+        if sys.platform == "win32" and is_process_running_windows("qemu-system-aarch64.exe"):
+            subprocess.run(
+                ["taskkill", "/F", "/IM", "qemu-system-aarch64.exe"],
+                creationflags=CREATE_NO_WINDOW,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+
+        self.boot_start_time = None
+        self.ui_queue.put(("scrcpy_status", ("Scrcpy: Chưa kết nối", "#94A3B8")))
+        self.ui_queue.put(("btn_state", ("Khởi Chạy VM", "#2563EB", "#1D4ED8")))
+        self._set_state("idle", "TRẠNG THÁI: SẴN SÀNG (IDLE)", "#94A3B8")
+        self._log("Đã tắt máy ảo sạch sẽ (không còn tiến trình mồ côi).")
+
+    def _start_watchdog_thread(self) -> None:
+        def watch() -> None:
+            while True:
+                time.sleep(1.5)
+                if not self.cfg.get("watchdog_enabled", True):
+                    continue
+                if self.vm_state in ("booting_kernel", "starting_services", "ready"):
+                    if self.emulator_proc and self.emulator_proc.poll() is not None and not self.stop_requested.is_set():
+                        self._log(f"[WATCHDOG] Cảnh báo: Emulator đã dừng đột ngột (code={self.emulator_proc.returncode}).")
+                        self.boot_start_time = None
+                        self.ui_queue.put(("btn_state", ("Khởi Chạy VM", "#2563EB", "#1D4ED8")))
+                        self._set_state("error", "TRẠNG THÁI: CRASH DETECTED", "#EF4444")
+                        self.ui_queue.put(("scrcpy_status", ("Scrcpy: Ngắt kết nối", "#EF4444")))
+                if self.vm_state == "ready":
+                    if self.scrcpy_proc and self.scrcpy_proc.poll() is not None:
+                        self.ui_queue.put(("scrcpy_status", ("Scrcpy: Đã đóng cửa sổ", "#F59E0B")))
+                        self.scrcpy_proc = None
+
+        threading.Thread(target=watch, daemon=True).start()
+
+    # --------------------------------------------------------------------------
+    # Resolution, Screenshot & Screen Recording
+    # --------------------------------------------------------------------------
+    def _apply_resolution_live(self) -> None:
+        try:
+            w = max(320, int(self.width_entry.get().strip()))
+            h = max(480, int(self.height_entry.get().strip()))
+            dpi = max(120, int(self.dpi_entry.get().strip()))
+        except ValueError:
+            messagebox.showwarning("Sai định dạng", "Width, Height và DPI phải là số nguyên hợp lệ.")
+            return
+
+        self.cfg["resolution_preset"] = "Custom"
+        self.cfg["custom_width"], self.cfg["custom_height"], self.cfg["custom_dpi"] = w, h, dpi
+        self.res_menu.set("Custom")
+        save_config(self.cfg)
+
+        if self.vm_state == "ready":
+            def run_apply() -> None:
+                self._run_adb(["shell", "wm", "size", f"{w}x{h}"], timeout=10)
+                self._run_adb(["shell", "wm", "density", str(dpi)], timeout=10)
+                self._log(f"Đã cập nhật trực tiếp qua ADB: {w}x{h} @ {dpi} DPI.")
+
+            threading.Thread(target=run_apply, daemon=True).start()
+        else:
+            self._log(f"Đã lưu cấu hình độ phân giải {w}x{h} @ {dpi} DPI cho lần boot tới.")
+
+    def _reset_resolution_default(self) -> None:
+        self.cfg["resolution_preset"] = "Native / Default"
+        self.cfg["custom_width"], self.cfg["custom_height"], self.cfg["custom_dpi"] = 1080, 2400, 420
+        self.res_menu.set("Native / Default")
+        self._populate_res_entries(1080, 2400, 420)
+        save_config(self.cfg)
+
+        if self.vm_state == "ready":
+            def run_reset() -> None:
+                self._run_adb(["shell", "wm", "size", "reset"], timeout=10)
+                self._run_adb(["shell", "wm", "density", "reset"], timeout=10)
+                self._log("Đã reset độ phân giải & DPI về mặc định gốc của ROM.")
+
+            threading.Thread(target=run_reset, daemon=True).start()
+        else:
+            self._log("Đã reset độ phân giải về Native / Default.")
+
+    def _take_screenshot_async(self) -> None:
+        def worker() -> None:
+            try:
+                SCREENSHOT_DIR.mkdir(parents=True, exist_ok=True)
+                out_file = SCREENSHOT_DIR / f"pixelos_{time.strftime('%Y%m%d_%H%M%S')}.png"
+                res = subprocess.run(
+                    [str(ADB_EXE), "exec-out", "screencap", "-p"],
+                    creationflags=CREATE_NO_WINDOW,
+                    capture_output=True,
+                    timeout=15,
+                )
+                if res.returncode == 0 and res.stdout.startswith(b"\x89PNG"):
+                    out_file.write_bytes(res.stdout)
+                    self._log(f"Đã lưu ảnh chụp màn hình: {out_file}")
+                else:
+                    self._log("Không thể chụp ảnh màn hình (kiểm tra máy ảo đã boot chưa).")
+            except Exception as exc:
+                self._log(f"Lỗi chụp ảnh: {exc}")
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _toggle_recording_async(self) -> None:
+        if not self.is_recording:
+            if not SCRCPY_EXE.is_file():
+                self._log("Thiếu tools/scrcpy/scrcpy.exe để quay video.")
+                return
+            RECORDING_DIR.mkdir(parents=True, exist_ok=True)
+            out_mp4 = RECORDING_DIR / f"rec_{time.strftime('%Y%m%d_%H%M%S')}.mp4"
+            env = os.environ.copy()
+            env["ADB"] = str(ADB_EXE)
+            try:
+                self.record_proc = subprocess.Popen(
+                    [
+                        str(SCRCPY_EXE),
+                        "--no-playback",
+                        "--no-audio",
+                        "--video-codec=h264",
+                        f"--record={out_mp4}",
+                    ],
+                    cwd=str(SCRCPY_EXE.parent),
+                    env=env,
+                    creationflags=CREATE_NO_WINDOW,
+                )
+                self.job_guard.assign(self.record_proc)
+                self.is_recording = True
+                self.btn_record.configure(text="Dừng Quay Video", fg_color="#DC2626", hover_color="#B91C1C")
+                self._log(f"Đang quay video màn hình -> {out_mp4}")
+            except Exception as exc:
+                self._log(f"Lỗi quay video: {exc}")
+        else:
+            if self.record_proc and self.record_proc.poll() is None:
+                self.record_proc.terminate()
+            self.record_proc = None
+            self.is_recording = False
+            self.btn_record.configure(text="Quay Video (MP4)", fg_color="#475569", hover_color="#334155")
+            self._log("Đã dừng quay video và đóng gói file MP4.")
+
+    # --------------------------------------------------------------------------
+    # Tab 2: Drag-and-Drop APK / APKS / XAPK Installer
+    # --------------------------------------------------------------------------
+    def _on_windnd_drop(self, raw_files: list[bytes]) -> None:
+        paths: list[str] = []
+        for item in raw_files:
+            try:
+                decoded = item.decode("utf-8")
+            except UnicodeDecodeError:
+                decoded = item.decode("mbcs", errors="replace")
+            if Path(decoded).suffix.lower() in (".apk", ".apks", ".xapk"):
+                paths.append(decoded)
+        if paths:
+            self.tabview.set("2. Cài Đặt APK (Kéo Thả)")
+            self._enqueue_apks(paths)
+        else:
+            self._apk_log("Bỏ qua file không phải .apk / .apks / .xapk.")
+
+    def _browse_apks(self) -> None:
+        files = filedialog.askopenfilenames(
+            title="Chọn file APK / APKS / XAPK",
+            filetypes=[("Android Packages", "*.apk *.apks *.xapk"), ("All Files", "*.*")],
+        )
+        if files:
+            self._enqueue_apks(list(files))
+
+    def _clear_done_apks(self) -> None:
+        self.apk_log_box.delete("1.0", "end")
+        self.apk_progress.set(0)
+
+    def _enqueue_apks(self, paths: list[str]) -> None:
+        for p in paths:
+            self.apk_queue_items.append({"path": p})
+            self._apk_log(f"[HÀNG ĐỢI] {Path(p).name}")
+        if not self.apk_installing:
+            self.apk_installing = True
+            threading.Thread(target=self._process_apk_queue, daemon=True).start()
+
+    def _process_apk_queue(self) -> None:
+        total = len(self.apk_queue_items)
+        done = 0
+        try:
+            while self.apk_queue_items:
+                item = self.apk_queue_items.pop(0)
+                pkg_path = Path(item["path"])
+                ext = pkg_path.suffix.lower()
+                self._apk_log(f"Đang cài đặt: {pkg_path.name}...")
+
+                try:
+                    if ext == ".apk":
+                        res = self._run_adb(["install", "-r", "-d", str(pkg_path)], timeout=180)
+                    else:
+                        # Extract split APKs from .apks or .xapk and run install-multiple
+                        with tempfile.TemporaryDirectory(prefix="apk_bundle_") as tmpdir:
+                            with zipfile.ZipFile(pkg_path, "r") as zf:
+                                apk_entries = [
+                                    m for m in zf.namelist()
+                                    if m.lower().endswith(".apk") and not m.startswith("__MACOSX")
+                                ]
+                                if not apk_entries:
+                                    raise RuntimeError("Không tìm thấy file .apk bên trong gói nén.")
+                                extracted = []
+                                for entry in apk_entries:
+                                    out = Path(tmpdir) / Path(entry).name
+                                    with zf.open(entry) as src, open(out, "wb") as dst:
+                                        shutil.copyfileobj(src, dst)
+                                    extracted.append(str(out))
+                            res = self._run_adb(["install-multiple", "-r", "-d", *extracted], timeout=240)
+
+                    if res.returncode == 0:
+                        self._apk_log(f"[SUCCESS] {pkg_path.name} -> Đã cài thành công.")
+                    else:
+                        err = (res.stderr or res.stdout).strip()
+                        self._apk_log(f"[FAILED] {pkg_path.name} -> {err}")
+                except Exception as exc:
+                    self._apk_log(f"[ERROR] {pkg_path.name} -> {exc}")
+
+                done += 1
+                total_now = max(total, done + len(self.apk_queue_items))
+                self.ui_queue.put(("apk_progress", done / max(1, total_now)))
+        finally:
+            self.apk_installing = False
+
+    # --------------------------------------------------------------------------
+    # Tab 3: GSF ID, +10GB Sparse Userdata, and Dev Bonus Tweaks
+    # --------------------------------------------------------------------------
+    def _fetch_gsf_id_async(self) -> None:
+        def worker() -> None:
+            try:
+                res = self._run_adb(
+                    [
+                        "shell",
+                        "content",
+                        "query",
+                        "--uri",
+                        "content://com.google.android.gsf.gservices",
+                        "--projection",
+                        "value",
+                        "--where",
+                        "name='android_id'",
+                    ],
+                    timeout=12,
+                )
+                m = re.search(r"value=(\d+)", res.stdout or "")
+                if m:
+                    gsf_id = m.group(1)
+                    self.ui_queue.put(("gsf", gsf_id))
+                    self._log(f"[GSF ID] Lấy thành công qua content query: {gsf_id}")
+                    return
+
+                # Fallback: stream gservices.db via root su and query with Python's built-in sqlite3
+                db_res = subprocess.run(
+                    [
+                        str(ADB_EXE),
+                        "exec-out",
+                        "su",
+                        "-c",
+                        "cat /data/data/com.google.android.gsf/databases/gservices.db",
+                    ],
+                    creationflags=CREATE_NO_WINDOW,
+                    capture_output=True,
+                    timeout=15,
+                )
+                if db_res.returncode == 0 and db_res.stdout.startswith(b"SQLite format 3"):
+                    with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tf:
+                        tf.write(db_res.stdout)
+                        tmp_db = tf.name
+                    try:
+                        conn = sqlite3.connect(tmp_db)
+                        row = conn.execute("SELECT value FROM main WHERE name='android_id'").fetchone()
+                        conn.close()
+                        if row and row[0]:
+                            self.ui_queue.put(("gsf", str(row[0])))
+                            self._log(f"[GSF ID] Lấy thành công từ gservices.db: {row[0]}")
+                            return
+                    finally:
+                        os.remove(tmp_db)
+
+                self._log("[GSF ID] Chưa có android_id (hãy mở Play Store/GSF hoặc kiểm tra quyền root).")
+            except Exception as exc:
+                self._log(f"[GSF ID] Lỗi truy vấn: {exc}")
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _copy_gsf_id(self) -> None:
+        val = self.gsf_entry.get().strip()
+        if not val:
+            return
+        self.clipboard_clear()
+        self.clipboard_append(val)
+        self._log(f"Đã copy GSF ID ({val}) vào Clipboard.")
+
+    def _describe_userdata(self) -> str:
+        ud = ROM_DATA_DIR / "userdata.img"
+        if not ud.is_file():
+            return "rom_data/userdata.img: Chưa tìm thấy"
+        gb = ud.stat().st_size / (1024 ** 3)
+        pending = " (Đang chờ resize2fs)" if EXPAND_PENDING_FLAG.is_file() else ""
+        return f"Dung lượng ảo hiện tại: {gb:.2f} GB{pending}"
+
+    def _expand_userdata_10gb(self) -> None:
+        if self.vm_state != "idle" or is_process_running_windows("qemu-system-aarch64.exe"):
+            messagebox.showwarning(
+                "Máy ảo đang chạy",
+                "Vui lòng tắt hoàn toàn máy ảo trước khi mở rộng userdata.img!",
+            )
+            return
+
+        ud = ROM_DATA_DIR / "userdata.img"
+        if not ud.is_file():
+            messagebox.showerror("Thiếu file", f"Không tìm thấy {ud}")
+            return
+
+        try:
+            new_bytes = set_ntfs_sparse_and_extend(ud, 10 * (1024 ** 3))
+            EXPAND_PENDING_FLAG.write_text(str(new_bytes), encoding="utf-8")
+            self.userdata_info_label.configure(text=self._describe_userdata())
+            self._log(
+                f"[STORAGE] Đã nới rộng userdata.img dạng sparse lên {new_bytes / (1024**3):.2f} GB. Sẽ tự resize2fs ở lần boot kế tiếp!"
+            )
+            messagebox.showinfo(
+                "Mở rộng thành công",
+                f"userdata.img đã tăng thêm +10GB (tổng {new_bytes / (1024**3):.2f} GB).\n"
+                "Lần boot tiếp theo, hệ thống sẽ tự chạy resize2fs bảo toàn dữ liệu.",
+            )
+        except Exception as exc:
+            messagebox.showerror("Lỗi mở rộng bộ nhớ", str(exc))
+
+    def _open_adb_shell_console(self) -> None:
+        if not ADB_EXE.is_file():
+            messagebox.showerror("Thiếu ADB", f"Không tìm thấy {ADB_EXE}")
+            return
+        try:
+            subprocess.Popen(
+                ["cmd.exe", "/k", str(ADB_EXE), "shell"],
+                creationflags=CREATE_NEW_CONSOLE,
+            )
+        except Exception as exc:
+            self._log(f"Lỗi mở ADB Shell: {exc}")
+
+    def _push_file_to_download_async(self) -> None:
+        files = filedialog.askopenfilenames(title="Chọn file gửi vào /sdcard/Download")
+        if not files:
+            return
+
+        def worker() -> None:
+            for fpath in files:
+                p = Path(fpath)
+                dest = f"/sdcard/Download/{p.name}"
+                res = self._run_adb(["push", str(p), dest], timeout=180)
+                if res.returncode == 0:
+                    self._run_adb(
+                        [
+                            "shell",
+                            "am",
+                            "broadcast",
+                            "-a",
+                            "android.intent.action.MEDIA_SCANNER_SCAN_FILE",
+                            "-d",
+                            f"file://{dest}",
+                        ],
+                        timeout=10,
+                    )
+                    self._log(f"[PUSH] Đã gửi thành công: {dest}")
+                else:
+                    self._log(f"[PUSH] Thất bại ({p.name}): {res.stderr.strip()}")
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _flush_vm_ram_async(self) -> None:
+        def worker() -> None:
+            try:
+                self._run_adb(["shell", "am", "kill-all"], timeout=10)
+                self._run_adb(["shell", "cmd", "package", "trim-caches", "128M"], timeout=15)
+                self._run_adb(["shell", "su", "-c", "sync && echo 3 > /proc/sys/vm/drop_caches"], timeout=10)
+                self._log("[RAM CLEAN] Đã dọn dẹp tiến trình nền, cache gói và kernel pagecache.")
+            except Exception as exc:
+                self._log(f"[RAM CLEAN] Lỗi: {exc}")
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _toggle_nav_bar_async(self) -> None:
+        self.nav_gesture_mode = not self.nav_gesture_mode
+        target_overlay = (
+            "com.android.internal.systemui.navbar.gestural"
+            if self.nav_gesture_mode
+            else "com.android.internal.systemui.navbar.threebutton"
+        )
+        other_overlay = (
+            "com.android.internal.systemui.navbar.threebutton"
+            if self.nav_gesture_mode
+            else "com.android.internal.systemui.navbar.gestural"
+        )
+
+        def worker() -> None:
+            try:
+                self._run_adb(["shell", "cmd", "overlay", "disable", other_overlay], timeout=10)
+                self._run_adb(["shell", "cmd", "overlay", "enable", target_overlay], timeout=10)
+                mode_name = "Cử chỉ toàn màn hình" if self.nav_gesture_mode else "3 nút truyền thống"
+                self._log(f"[NAV] Đã chuyển thanh điều hướng sang: {mode_name}.")
+            except Exception as exc:
+                self._log(f"[NAV] Lỗi đổi thanh điều hướng: {exc}")
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    # --------------------------------------------------------------------------
+    # Clean Shutdown
+    # --------------------------------------------------------------------------
+    def _on_app_close(self) -> None:
+        if self.vm_state != "idle":
+            if not messagebox.askyesno(
+                "Xác nhận thoát",
+                "Máy ảo đang chạy. Bạn có muốn dừng máy ảo và thoát an toàn không?",
+            ):
+                return
+
+            def shutdown_and_exit() -> None:
+                self._stop_vm_worker()
+                self.after(0, self._finalize_exit)
+
+            self._set_state("stopping", "TRẠNG THÁI: ĐANG ĐÓNG AN TOÀN...", "#F59E0B")
+            threading.Thread(target=shutdown_and_exit, daemon=True).start()
+            return
+        self._finalize_exit()
+
+    def _finalize_exit(self) -> None:
+        self.job_guard.close()
+        self.destroy()
+
+
+if __name__ == "__main__":
+    app = PixelOSLauncherApp()
+    app.mainloop()
