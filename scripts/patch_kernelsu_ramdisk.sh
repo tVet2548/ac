@@ -37,7 +37,11 @@ esac
 echo "Detected ramdisk compression: $RAMDISK_COMP"
 
 MAGISK_API="https://api.github.com/repos/topjohnwu/Magisk/releases/latest"
-MAGISK_APK_URL=$(curl -fsSL "$MAGISK_API" | jq -r '.assets[] | select(.name | test("^Magisk-v.*\\.apk$")) | .browser_download_url' | head -n1)
+CURL_AUTH_ARGS=()
+if [ -n "${GITHUB_TOKEN:-}" ]; then
+  CURL_AUTH_ARGS=(-H "Authorization: Bearer $GITHUB_TOKEN")
+fi
+MAGISK_APK_URL=$(curl -fsSL "${CURL_AUTH_ARGS[@]}" "$MAGISK_API" | jq -r '.assets[] | select(.name | test("^Magisk-v.*\\.apk$")) | .browser_download_url' | head -n1)
 if [ -z "$MAGISK_APK_URL" ] || [ "$MAGISK_APK_URL" = "null" ]; then
   echo "ERROR: Failed to locate Magisk release APK for magiskboot binary."
   exit 1

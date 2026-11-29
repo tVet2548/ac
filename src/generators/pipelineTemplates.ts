@@ -88,15 +88,15 @@ export const ASSERTION_MATRIX: AssertionRule[] = [
     id: 'emulator-binaries',
     stage: 'Stage 1: Acquisition',
     target: 'emulator/emulator.exe & emulator/platform-tools/adb.exe',
-    check: 'SHA-1 XML checksum + verify emulator.exe, qemu-system-aarch64.exe, adb.exe',
-    threshold: 'PE32+ x86-64 executable magic verified via file',
-    onFailure: 'exit 1 if any binary missing or corrupt',
+    check: 'SHA-1 XML checksum + recursive verify emulator.exe, qemu-system-aarch64.exe (windows-x86_64), adb.exe',
+    threshold: 'PE32+ x86-64 executable magic verified via file (with revision fallback)',
+    onFailure: 'Try previous emulator revision or exit 1 if binary missing',
   },
   {
     id: 'angle-dlls',
     stage: 'Stage 1: Acquisition',
     target: 'ANGLE DirectX 11 Libraries',
-    check: 'Assert libEGL.dll and libGLESv2.dll exist inside emulator/lib64',
+    check: 'Recursively assert libEGL.dll and libGLESv2.dll exist inside emulator/',
     threshold: 'Both DLLs present (non-zero)',
     onFailure: 'exit 1 to protect Intel HD 2500 rendering path',
   },
@@ -136,9 +136,9 @@ export const ASSERTION_MATRIX: AssertionRule[] = [
     id: 'kmi-match',
     stage: 'Stage 3: KernelSU',
     target: 'rom_data/kernel-ranchu KMI vs tiann/KernelSU',
-    check: 'Regex Linux version X.Y.Z-androidNN-M -> match *_kernelsu.ko in tiann/KernelSU',
+    check: 'Regex Linux version X.Y.Z-androidNN-M -> match *_kernelsu.ko (AOSP + google_apis fallback)',
     threshold: '100% exact KMI match (GKI 6.6 -> fallback 6.1)',
-    onFailure: 'exit 1 if no AOSP ARM64 kernel matches official KSU release',
+    onFailure: 'exit 1 if no AOSP/Google APIs ARM64 kernel matches official KSU release',
   },
   {
     id: 'ramdisk-cpio',
@@ -152,8 +152,8 @@ export const ASSERTION_MATRIX: AssertionRule[] = [
     id: 'portable-paths',
     stage: 'Stage 4: Portable VM',
     target: 'Synchronized rom_data/ & tools/apk/KernelSU.apk',
-    check: 'Relative %~dp0 / sys.executable pathing, 14 required files non-empty',
-    threshold: 'All 14 required ROM bundle files verified',
+    check: 'Relative %~dp0 / sys.executable pathing, 12 core files + recursive QEMU & ANGLE DLLs',
+    threshold: 'All required ROM bundle files & PE32+ binaries verified',
     onFailure: 'verify_portable_bundle.sh exits 1',
   },
   {
@@ -289,6 +289,8 @@ jobs:
           df -h /
 
       - name: Stage 1B & 3 — Resolve Google SDK (Emulator + ADB + ARM64 GKI) and patch KernelSU LKM
+        env:
+          GITHUB_TOKEN: \${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           python3 scripts/resolve_sdk.py \\

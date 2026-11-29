@@ -110,6 +110,8 @@ jobs:
           df -h /
 
       - name: Stage 1B & 3 — Resolve Google SDK (Emulator + ADB + ARM64 GKI) and patch KernelSU LKM
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           python3 scripts/resolve_sdk.py \
@@ -136,7 +138,7 @@ jobs:
             -e "s|__GPU_BACKEND__|${{ inputs.gpu_backend }}|g" \
             -e "s|__NO_ANIM_FLAGS__|-no-snapshot -no-boot-anim|g" \
             -e "s|__QEMU_TCG_FLAGS__|-qemu -accel tcg,thread=multi|g" \
-            -e "s|__ANIM_SCALE__|0.5|g" \
+            -e "s|__ANIM_SCALE__|0.25|g" \
             portable/Run_PixelOS.bat > "$PORTABLE_DIR/Run_PixelOS.bat"
           unix2dos "$PORTABLE_DIR/Run_PixelOS.bat" 2>/dev/null || sed -i 's/$/\r/' "$PORTABLE_DIR/Run_PixelOS.bat"
 
