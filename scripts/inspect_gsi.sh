@@ -46,25 +46,29 @@ fi
 EXT4_MAGIC=$(dd if="$TARGET_SYSTEM" bs=1 skip=1080 count=2 2>/dev/null | xxd -p | tr '[:upper:]' '[:lower:]')
 EROFS_MAGIC=$(dd if="$TARGET_SYSTEM" bs=1 skip=1024 count=4 2>/dev/null | xxd -p | tr '[:upper:]' '[:lower:]')
 FS_DESC=$(file -b "$TARGET_SYSTEM")
-echo "system.img inspection: $FS_DESC (ext4_magic=$EXT4_MAGIC, erofs_magic=$EROFS_MAGIC)"
+echo "GSI partition inspection: $FS_DESC (ext4_magic=$EXT4_MAGIC, erofs_magic=$EROFS_MAGIC)"
 
 if [ "$EXT4_MAGIC" = "53ef" ]; then
-  echo "Verified valid ext4 filesystem on system.img."
+  echo "Verified valid ext4 filesystem on GSI partition."
   e2fsck -n -f "$TARGET_SYSTEM" >/dev/null 2>&1 || echo "Note: ext4 clean check completed with warnings (expected for read-only GSI)."
 elif [ "$EROFS_MAGIC" = "e2e1f5e0" ]; then
-  echo "Verified valid EROFS filesystem on system.img."
+  echo "Verified valid EROFS filesystem on GSI partition."
   dump.erofs "$TARGET_SYSTEM" >/dev/null 2>&1 || true
 else
-  echo "ERROR: system.img is neither valid ext4 nor valid erofs! (ext4=$EXT4_MAGIC, erofs=$EROFS_MAGIC)"
+  echo "ERROR: GSI partition is neither valid ext4 nor valid erofs! (ext4=$EXT4_MAGIC, erofs=$EROFS_MAGIC)"
   exit 1
 fi
 
-# Create 2GB sparse userdata.img formatted as ext4 to avoid Windows NTFS extraction bloat
+GSI_RAW_OUT="$SYSIMG_OUT/gsi_system.raw"
+mv "$TARGET_SYSTEM" "$GSI_RAW_OUT"
+echo "Staged raw GSI system partition at $GSI_RAW_OUT (awaiting Stage 3 GPT+super assembly)."
+
+# Create 2GB sparse userdata.img formatted as ext4 (with encrypt,quota for Android 14/15 fstab.ranchu)
 USERDATA_IMG="$SYSIMG_OUT/userdata.img"
 echo "Creating 2GB sparse ext4 userdata.img..."
 rm -f "$USERDATA_IMG"
 truncate -s 2G "$USERDATA_IMG"
-mkfs.ext4 -F -L data "$USERDATA_IMG" >/dev/null
+mkfs.ext4 -F -b 4096 -O encrypt,quota -L data "$USERDATA_IMG" >/dev/null
 PHYS_BLOCKS=$(stat -c%b "$USERDATA_IMG")
 VIRT_SIZE=$(stat -c%s "$USERDATA_IMG")
 echo "userdata.img created: virtual=$VIRT_SIZE bytes, physical_512b_blocks=$PHYS_BLOCKS"

@@ -7,6 +7,7 @@ Drag-and-Drop APK/APKS/XAPK installation, GSF ID extraction, and +10GB sparse ex
 """
 from __future__ import annotations
 
+from collections import deque
 import ctypes
 from ctypes import wintypes
 import json
@@ -81,12 +82,27 @@ DEFAULT_CONFIG: dict = {
     "watchdog_enabled": True,
     "auto_scrcpy": True,
     "scrcpy_no_audio": False,
+    "show_qemu_window": False,
     "scrcpy_bitrate": "8M",
     "scrcpy_max_fps": 60,
 }
 
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 CREATE_NEW_CONSOLE = 0x00000010 if sys.platform == "win32" else 0
+
+
+def read_rom_api_level() -> str:
+    build_prop = ROM_DATA_DIR / "build.prop"
+    if build_prop.is_file():
+        try:
+            for line in build_prop.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.startswith("ro.build.version.sdk="):
+                    val = line.split("=", 1)[1].strip()
+                    if val.isdigit() and int(val) >= 30:
+                        return val
+        except Exception:
+            pass
+    return "35"
 
 
 def load_config() -> dict:
@@ -270,6 +286,7 @@ class PixelOSLauncherApp(ctk.CTk):
 
         self.vm_state = "idle"  # idle | booting_kernel | starting_services | ready | stopping | error
         self.boot_start_time: float | None = None
+        self.active_adb_serial: str = "emulator-5554"
         self.stop_requested = threading.Event()
         self.apk_queue_items: list[dict] = []
         self.apk_installing = False
@@ -458,34 +475,42 @@ class PixelOSLauncherApp(ctk.CTk):
         self.watchdog_var = tk.BooleanVar(value=True)
         self.auto_scrcpy_var = tk.BooleanVar(value=True)
         self.no_audio_var = tk.BooleanVar(value=False)
+        self.show_qemu_var = tk.BooleanVar(value=False)
 
         ctk.CTkSwitch(
             mod_frame,
             text="Siêu Mượt (Anim 0.25x, Tắt Blur, Fixed Performance)",
             variable=self.ui_boost_var,
             command=self._sync_ui_to_config,
-        ).grid(row=2, column=0, padx=14, pady=4, sticky="w")
+        ).grid(row=2, column=0, padx=14, pady=3, sticky="w")
 
         ctk.CTkSwitch(
             mod_frame,
             text="Chống Treo & Watchdog (Giám sát QEMU + Scrcpy)",
             variable=self.watchdog_var,
             command=self._sync_ui_to_config,
-        ).grid(row=3, column=0, padx=14, pady=4, sticky="w")
+        ).grid(row=3, column=0, padx=14, pady=3, sticky="w")
 
         ctk.CTkSwitch(
             mod_frame,
             text="Tự mở Scrcpy Direct3D H.264 ngay khi boot xong",
             variable=self.auto_scrcpy_var,
             command=self._sync_ui_to_config,
-        ).grid(row=4, column=0, padx=14, pady=4, sticky="w")
+        ).grid(row=4, column=0, padx=14, pady=3, sticky="w")
 
         ctk.CTkSwitch(
             mod_frame,
             text="Tắt âm thanh Scrcpy (--no-audio) để giảm tải CPU",
             variable=self.no_audio_var,
             command=self._sync_ui_to_config,
-        ).grid(row=5, column=0, padx=14, pady=(4, 12), sticky="w")
+        ).grid(row=5, column=0, padx=14, pady=3, sticky="w")
+
+        ctk.CTkSwitch(
+            mod_frame,
+            text="Hiện cửa sổ QEMU gốc (Debug khi theo dõi boot)",
+            variable=self.show_qemu_var,
+            command=self._sync_ui_to_config,
+        ).grid(row=6, column=0, padx=14, pady=(3, 10), sticky="w")
 
         # Quick Scrcpy & Capture Bar
         action_bar = ctk.CTkFrame(self.tab_control, corner_radius=10)
@@ -736,6 +761,7 @@ class PixelOSLauncherApp(ctk.CTk):
         self.watchdog_var.set(bool(self.cfg.get("watchdog_enabled", True)))
         self.auto_scrcpy_var.set(bool(self.cfg.get("auto_scrcpy", True)))
         self.no_audio_var.set(bool(self.cfg.get("scrcpy_no_audio", False)))
+        self.show_qemu_var.set(bool(self.cfg.get("show_qemu_window", False)))
 
     def _populate_res_entries(self, w: int, h: int, dpi: int) -> None:
         for entry, val in ((self.width_entry, w), (self.height_entry, h), (self.dpi_entry, dpi)):
@@ -747,6 +773,7 @@ class PixelOSLauncherApp(ctk.CTk):
         self.cfg["watchdog_enabled"] = bool(self.watchdog_var.get())
         self.cfg["auto_scrcpy"] = bool(self.auto_scrcpy_var.get())
         self.cfg["scrcpy_no_audio"] = bool(self.no_audio_var.get())
+        self.cfg["show_qemu_window"] = bool(self.show_qemu_var.get())
         try:
             self.cfg["custom_width"] = max(320, int(self.width_entry.get().strip()))
             self.cfg["custom_height"] = max(480, int(self.height_entry.get().strip()))
@@ -835,11 +862,15 @@ class PixelOSLauncherApp(ctk.CTk):
     # --------------------------------------------------------------------------
     # ADB Helpers (Non-Blocking Safe Wrappers)
     # --------------------------------------------------------------------------
-    def _run_adb(self, args: list[str], timeout: int = 20) -> subprocess.CompletedProcess:
+    def _run_adb(self, args: list[str], timeout: int = 20, use_serial: bool = True) -> subprocess.CompletedProcess:
         if not ADB_EXE.is_file():
             raise FileNotFoundError(f"Không tìm thấy adb.exe tại {ADB_EXE}")
+        cmd = [str(ADB_EXE)]
+        if use_serial and args and args[0] not in ("start-server", "kill-server", "devices", "reconnect"):
+            cmd.extend(["-s", self.active_adb_serial])
+        cmd.extend(args)
         return subprocess.run(
-            [str(ADB_EXE), *args],
+            cmd,
             creationflags=CREATE_NO_WINDOW,
             capture_output=True,
             text=True,
@@ -848,17 +879,41 @@ class PixelOSLauncherApp(ctk.CTk):
             timeout=timeout,
         )
 
+    def _detect_emulator_serial(self) -> tuple[str | None, bool]:
+        """Returns (ready_serial, saw_offline_emulator)."""
+        try:
+            res = self._run_adb(["devices"], timeout=5, use_serial=False)
+        except Exception:
+            return None, False
+        saw_offline = False
+        fallback_ready = None
+        for line in (res.stdout or "").splitlines():
+            parts = line.strip().split()
+            if len(parts) < 2:
+                continue
+            serial, state = parts[0], parts[1]
+            if not serial.startswith("emulator-"):
+                continue
+            if state == "device":
+                if serial == "emulator-5554":
+                    return serial, False
+                fallback_ready = serial
+            elif state == "offline":
+                saw_offline = True
+        return fallback_ready, saw_offline
+
     def _ensure_avd_files(self, w: int, h: int, dpi: int) -> None:
         avd_subdir = AVD_DIR / "PixelOS17.avd"
         avd_subdir.mkdir(parents=True, exist_ok=True)
         (DATA_DIR / ".android").mkdir(parents=True, exist_ok=True)
+        api_level = read_rom_api_level()
 
         with open(AVD_DIR / "PixelOS17.ini", "w", encoding="utf-8") as f:
             f.write(
                 "avd.ini.encoding=UTF-8\n"
                 f"path={avd_subdir}\n"
                 "path.rel=PixelOS17.avd\n"
-                "target=android-27\n"
+                f"target=android-{api_level}\n"
             )
 
         with open(avd_subdir / "config.ini", "w", encoding="utf-8") as f:
@@ -868,6 +923,7 @@ class PixelOSLauncherApp(ctk.CTk):
                 "avd.ini.displayname=PixelOS 17 Portable\n"
                 "avd.ini.encoding=UTF-8\n"
                 "image.sysdir.1=rom_data/\n"
+                "disk.cachePartition=no\n"
                 "disk.dataPartition.size=2048M\n"
                 "fastboot.forceColdBoot=yes\n"
                 "hw.accelerometer=yes\n"
@@ -997,10 +1053,12 @@ class PixelOSLauncherApp(ctk.CTk):
                             pass
 
             try:
-                self._run_adb(["start-server"], timeout=10)
+                self._run_adb(["start-server"], timeout=10, use_serial=False)
             except Exception:
                 pass
 
+            api_level = read_rom_api_level()
+            enc_key_path = ROM_DATA_DIR / "encryptionkey.img"
             cmd = [
                 str(EMULATOR_EXE),
                 "-avd", "PixelOS17",
@@ -1009,69 +1067,121 @@ class PixelOSLauncherApp(ctk.CTk):
                 "-ramdisk", str(ramdisk_path),
                 "-system", str(ROM_DATA_DIR / "system.img"),
                 "-vendor", str(ROM_DATA_DIR / "vendor.img"),
+            ]
+            if enc_key_path.is_file():
+                cmd.extend(["-encryption-key", str(enc_key_path)])
+            cmd.extend([
                 "-data", str(ROM_DATA_DIR / "userdata.img"),
+                "-no-cache",
                 "-cores", str(self.cfg["cpu_cores"]),
                 "-memory", str(self.cfg["ram_mb"]),
                 "-gpu", "swiftshader_indirect",
                 "-accel", "off",
-                "-feature", "-EncryptUserData,-DynamicPartition,-SystemAsRoot,-WindowsHypervisorPlatform,-Vulkan",
+                "-feature", "-WindowsHypervisorPlatform,-Vulkan",
                 "-no-snapshot",
                 "-no-snapshot-save",
                 "-no-snapshot-load",
                 "-no-boot-anim",
-                "-qt-hide-window",
-            ]
+                "-show-kernel",
+            ])
+            if not self.cfg.get("show_qemu_window", False):
+                cmd.append("-qt-hide-window")
             if preset != "Native / Default":
                 cmd.extend(["-skin", f"{w}x{h}"])
             cmd.extend(["-qemu", "-accel", "tcg,thread=multi"])
 
             self._log(
-                f"Khởi chạy QEMU/Emulator ({self.cfg['cpu_cores']} nhân, {self.cfg['ram_mb']} MB, ramdisk={ramdisk_path.name})"
+                f"Khởi chạy QEMU/Emulator (API {api_level}, {self.cfg['cpu_cores']} nhân, {self.cfg['ram_mb']} MB, ramdisk={ramdisk_path.name})"
             )
+            boot_log_path = DATA_DIR / "last_emulator_boot.log"
+            recent_lines: deque[str] = deque(maxlen=60)
+            last_milestone = {"line": ""}
+
             self.emulator_proc = subprocess.Popen(
                 cmd,
                 cwd=str(EMULATOR_DIR),
                 env=env,
                 creationflags=CREATE_NO_WINDOW,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
                 text=True,
                 errors="replace",
+                bufsize=1,
             )
             self.job_guard.assign(self.emulator_proc)
 
-            # Wait for ADB device & track boot stages
+            def _drain_emu_output(proc: subprocess.Popen) -> None:
+                keywords = (
+                    "fatal", "panic", "error", "warning |", "linux version",
+                    "first_stage", "init:", "adbd", "mounted", "androidboot", "zygote",
+                )
+                try:
+                    with open(boot_log_path, "w", encoding="utf-8", errors="replace") as lf:
+                        if proc.stdout is None:
+                            return
+                        for raw_line in proc.stdout:
+                            line = raw_line.rstrip("\r\n")
+                            lf.write(line + "\n")
+                            lf.flush()
+                            if not line.strip():
+                                continue
+                            recent_lines.append(line)
+                            low = line.lower()
+                            if any(k in low for k in keywords):
+                                last_milestone["line"] = line[:140]
+                                if any(k in low for k in ("fatal", "panic", "error", "first_stage", "adbd")):
+                                    self._log(f"[QEMU] {line[:160]}")
+                except Exception:
+                    pass
+
+            threading.Thread(target=_drain_emu_output, args=(self.emulator_proc,), daemon=True).start()
+
+            # Wait up to 360s for ADB device (ARM64 TCG cold boot on i5-3475S takes ~2-4 mins)
             adb_ready = False
-            for _ in range(120):
+            for tick in range(360):
                 if self.stop_requested.is_set():
                     return
                 if self.emulator_proc.poll() is not None:
-                    err = (self.emulator_proc.stderr.read() if self.emulator_proc.stderr else "").strip()
-                    raise RuntimeError(f"Emulator thoát sớm (code={self.emulator_proc.returncode}): {err[-400:]}")
-                res = self._run_adb(["get-state"], timeout=4)
-                if res.returncode == 0 and "device" in res.stdout:
+                    tail = " | ".join(list(recent_lines)[-8:])
+                    raise RuntimeError(f"Emulator thoát sớm (code={self.emulator_proc.returncode}): {tail[-400:]}")
+                serial, saw_offline = self._detect_emulator_serial()
+                if serial:
+                    self.active_adb_serial = serial
                     adb_ready = True
                     break
+                if tick > 0 and tick % 20 == 0:
+                    if saw_offline:
+                        try:
+                            self._run_adb(["reconnect", "offline"], timeout=5, use_serial=False)
+                        except Exception:
+                            pass
+                    hint = f" | {last_milestone['line']}" if last_milestone["line"] else ""
+                    self._log(f"[BOOT] Đang chờ ADB ({tick}s/360s)...{hint}")
                 time.sleep(1.0)
 
             if not adb_ready:
-                raise RuntimeError("Hết thời gian chờ ADB nhận diện thiết bị ảo.")
+                tail = " | ".join(list(recent_lines)[-6:])
+                raise RuntimeError(
+                    f"Hết thời gian chờ ADB nhận diện thiết bị ảo (360s). Xem {boot_log_path}. Log cuối: {tail[-320:]}"
+                )
 
             self._set_state("starting_services", "TRẠNG THÁI: ĐANG KHỞI ĐỘNG ANDROID SERVICES...", "#38BDF8")
-            self._log("ADB đã kết nối. Đang chờ sys.boot_completed=1...")
+            self._log(f"ADB đã kết nối ({self.active_adb_serial}). Đang chờ sys.boot_completed=1...")
 
             booted = False
-            for _ in range(240):
+            for tick in range(320):
                 if self.stop_requested.is_set() or (self.emulator_proc and self.emulator_proc.poll() is not None):
                     return
-                res = self._run_adb(["shell", "getprop", "sys.boot_completed"], timeout=5)
+                res = self._run_adb(["shell", "getprop", "sys.boot_completed"], timeout=6)
                 if res.returncode == 0 and res.stdout.strip() == "1":
                     booted = True
                     break
+                if tick > 0 and tick % 20 == 0:
+                    self._log(f"[BOOT] Đang khởi động Android ART/SystemServer ({int(tick * 1.5)}s)...")
                 time.sleep(1.5)
 
             if not booted:
-                raise RuntimeError("Android không hoàn tất boot trong thời gian quy định.")
+                raise RuntimeError("Android không hoàn tất boot trong thời gian quy định (480s).")
 
             elapsed = time.monotonic() - (self.boot_start_time or time.monotonic())
             self._log(f"Boot hoàn tất sau {elapsed:.1f} giây!")
@@ -1160,6 +1270,7 @@ class PixelOSLauncherApp(ctk.CTk):
         env["ADB"] = str(ADB_EXE)
         cmd = [
             str(SCRCPY_EXE),
+            f"--serial={self.active_adb_serial}",
             "--video-codec=h264",
             f"--max-fps={self.cfg.get('scrcpy_max_fps', 60)}",
             f"--video-bit-rate={self.cfg.get('scrcpy_bitrate', '8M')}",
@@ -1176,9 +1287,7 @@ class PixelOSLauncherApp(ctk.CTk):
                 env=env,
                 creationflags=CREATE_NO_WINDOW,
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                text=True,
-                errors="replace",
+                stderr=subprocess.DEVNULL,
             )
             self.job_guard.assign(self.scrcpy_proc)
             self.ui_queue.put(("scrcpy_status", ("Scrcpy: Đang kết nối (Direct3D H.264)", "#22C55E")))
@@ -1301,7 +1410,7 @@ class PixelOSLauncherApp(ctk.CTk):
                 SCREENSHOT_DIR.mkdir(parents=True, exist_ok=True)
                 out_file = SCREENSHOT_DIR / f"pixelos_{time.strftime('%Y%m%d_%H%M%S')}.png"
                 res = subprocess.run(
-                    [str(ADB_EXE), "exec-out", "screencap", "-p"],
+                    [str(ADB_EXE), "-s", self.active_adb_serial, "exec-out", "screencap", "-p"],
                     creationflags=CREATE_NO_WINDOW,
                     capture_output=True,
                     timeout=15,
@@ -1329,6 +1438,7 @@ class PixelOSLauncherApp(ctk.CTk):
                 self.record_proc = subprocess.Popen(
                     [
                         str(SCRCPY_EXE),
+                        f"--serial={self.active_adb_serial}",
                         "--no-playback",
                         "--no-audio",
                         "--video-codec=h264",
@@ -1337,6 +1447,8 @@ class PixelOSLauncherApp(ctk.CTk):
                     cwd=str(SCRCPY_EXE.parent),
                     env=env,
                     creationflags=CREATE_NO_WINDOW,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
                 )
                 self.job_guard.assign(self.record_proc)
                 self.is_recording = True
@@ -1466,6 +1578,8 @@ class PixelOSLauncherApp(ctk.CTk):
                 db_res = subprocess.run(
                     [
                         str(ADB_EXE),
+                        "-s",
+                        self.active_adb_serial,
                         "exec-out",
                         "su",
                         "-c",
@@ -1546,7 +1660,7 @@ class PixelOSLauncherApp(ctk.CTk):
             return
         try:
             subprocess.Popen(
-                ["cmd.exe", "/k", str(ADB_EXE), "shell"],
+                ["cmd.exe", "/k", str(ADB_EXE), "-s", self.active_adb_serial, "shell"],
                 creationflags=CREATE_NEW_CONSOLE,
             )
         except Exception as exc:

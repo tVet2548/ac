@@ -19,12 +19,18 @@ if "%~1"=="--post-boot" goto :post_boot
 if not exist "%ANDROID_SDK_HOME%\.android" mkdir "%ANDROID_SDK_HOME%\.android"
 if not exist "%ANDROID_AVD_HOME%\PixelOS17.avd" mkdir "%ANDROID_AVD_HOME%\PixelOS17.avd"
 
+:: Detect guest API level dynamically from rom_data\build.prop (fallback 35)
+set "API_LEVEL=35"
+if exist "%ROM_DIR%\build.prop" (
+    for /f "tokens=2 delims==" %%A in ('findstr /b "ro.build.version.sdk=" "%ROM_DIR%\build.prop" 2^>nul') do set "API_LEVEL=%%A"
+)
+
 :: Keep PixelOS17.ini portable across any Windows drive/folder
 (
     echo avd.ini.encoding=UTF-8
     echo path=%ANDROID_AVD_HOME%\PixelOS17.avd
     echo path.rel=PixelOS17.avd
-    echo target=android-27
+    echo target=android-%API_LEVEL%
 ) > "%ANDROID_AVD_HOME%\PixelOS17.ini"
 
 if not exist "%EMU_EXE%" (
@@ -35,7 +41,7 @@ if not exist "%EMU_EXE%" (
 
 echo ============================================================================
 echo   PixelOS 17 Portable Android VM (Emulator v32.1.15 + SwiftShader + KSU)
-echo   Hardware Profile: __VM_CORES__ Cores / __VM_MEMORY_MB__ MB RAM / GPU: __GPU_BACKEND__
+echo   Hardware Profile: __VM_CORES__ Cores / __VM_MEMORY_MB__ MB RAM / GPU: __GPU_BACKEND__ / API %API_LEVEL%
 echo ============================================================================
 echo.
 
@@ -62,6 +68,9 @@ if exist "%ADB_EXE%" (
     start "" /b cmd /c ""%~f0" --post-boot"
 )
 
+set ENC_ARG=
+if exist "%ROM_DIR%\encryptionkey.img" set ENC_ARG=-encryption-key "%ROM_DIR%\encryptionkey.img"
+
 "%EMU_EXE%" ^
   -avd PixelOS17 ^
   -sysdir "%ROM_DIR%" ^
@@ -69,12 +78,14 @@ if exist "%ADB_EXE%" (
   -ramdisk "%ROM_DIR%\ramdisk_ksu.img" ^
   -system "%ROM_DIR%\system.img" ^
   -vendor "%ROM_DIR%\vendor.img" ^
+  %ENC_ARG% ^
   -data "%ROM_DIR%\userdata.img" ^
+  -no-cache ^
   -cores __VM_CORES__ ^
   -memory __VM_MEMORY_MB__ ^
   -gpu __GPU_BACKEND__ ^
   -accel off ^
-  -feature -EncryptUserData,-DynamicPartition,-SystemAsRoot,-WindowsHypervisorPlatform,-Vulkan ^
+  -feature -WindowsHypervisorPlatform,-Vulkan ^
   -no-snapshot -no-snapshot-save -no-snapshot-load ^
   __NO_ANIM_FLAGS__ ^
   __QEMU_TCG_FLAGS__
@@ -89,7 +100,7 @@ set "BOOT_VAL="
 for /f "delims=" %%A in ('"%ADB_EXE%" shell getprop sys.boot_completed 2^>nul') do set "BOOT_VAL=%%A"
 if "%BOOT_VAL%"=="1" goto :boot_ready
 set /a RETRIES+=1
-if %RETRIES% GEQ 240 exit /b 0
+if %RETRIES% GEQ 360 exit /b 0
 timeout /t 2 /nobreak >nul
 goto :wait_boot_loop
 

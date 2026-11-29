@@ -3,6 +3,7 @@ import pixelosLauncherPy from '../../launcher/pixelos_launcher.py?raw';
 import launcherRequirementsTxt from '../../launcher/requirements.txt?raw';
 import fetchGsiSh from '../../scripts/fetch_gsi.sh?raw';
 import inspectGsiSh from '../../scripts/inspect_gsi.sh?raw';
+import lpmakeGptPy from '../../scripts/lpmake_gpt.py?raw';
 import lpunpackPy from '../../scripts/lpunpack.py?raw';
 import patchKernelSuSh from '../../scripts/patch_kernelsu_ramdisk.sh?raw';
 import resolveSdkPy from '../../scripts/resolve_sdk.py?raw';
@@ -111,15 +112,15 @@ export const ASSERTION_MATRIX: AssertionRule[] = [
   {
     id: 'super-unpack',
     stage: 'Stage 2: Partitions',
-    target: 'Dynamic super.img container',
-    check: 'Inspect offset 4096 for LP_METADATA_GEOMETRY_MAGIC (0x616c4467)',
-    threshold: 'Extracts system_a / system -> rom_data/system.img',
-    onFailure: 'lpunpack.py aborts on missing system extent',
+    target: 'Dynamic super.img & GPT+AVB0+super assembly',
+    check: 'Extract GSI raw partition, patch vendor/ramdisk fstab.ranchu, wrap GPT + AVB0(flags=3) + liblp super',
+    threshold: 'Valid EFI PART + AVB0 (flags=3) + LP_METADATA_GEOMETRY_MAGIC (0x616c4467)',
+    onFailure: 'lpmake_gpt.py / verify_portable_bundle.sh aborts build',
   },
   {
     id: 'system-fs',
     stage: 'Stage 2: Partitions',
-    target: 'rom_data/system.img filesystem',
+    target: 'GSI partition filesystem',
     check: 'Verify ext4 magic (0xEF53 @ 1080) or erofs magic (0xE0F5E1E2 @ 1024)',
     threshold: 'Valid ext4 or erofs superblock',
     onFailure: 'exit 1 if unrecognized filesystem',
@@ -128,7 +129,7 @@ export const ASSERTION_MATRIX: AssertionRule[] = [
     id: 'sparse-userdata',
     stage: 'Stage 2: Partitions',
     target: 'rom_data/userdata.img (2GB cap)',
-    check: 'truncate -s 2G + mkfs.ext4 -F -L data + first-boot Windows NTFS compact /c',
+    check: 'truncate -s 2G + mkfs.ext4 -F -b 4096 -O encrypt,quota -L data + Windows NTFS compact /c',
     threshold: '<= 2,147,483,648 bytes virtual (~7.5GB total extracted VM)',
     onFailure: 'mkfs.ext4 failure or > 2GB size aborts build',
   },
@@ -144,23 +145,23 @@ export const ASSERTION_MATRIX: AssertionRule[] = [
     id: 'ramdisk-cpio',
     stage: 'Stage 3: KernelSU',
     target: 'rom_data/ramdisk_stock.img & ramdisk_ksu.img',
-    check: 'Preserve ramdisk_stock.img + ksud boot-patch --ramdisk -> assert init, init.real, kernelsu.ko',
-    threshold: 'Both Stock & KSU ramdisks present and verified',
-    onFailure: 'exit 1 if any entry missing after patching',
+    check: 'Preserve fstab-filtered ramdisk_stock.img + ksud boot-patch -> assert init, init.real, kernelsu.ko, virtio_blk.ko',
+    threshold: 'Both Stock & KSU ramdisks present with clean fstab.ranchu',
+    onFailure: 'exit 1 if any entry missing or product/system_ext unstripped',
   },
   {
     id: 'sdk-avb-bypass',
     stage: 'Stage 4: Portable VM',
-    target: 'API 27 SDK Skeleton & AVB Bypass',
-    check: 'Verify platforms/android-27, platform-tools, rom_data/build.prop (sdk=27) & NO VerifiedBootParams.textproto',
-    threshold: 'Clean SDK skeleton & dm-verity unblocked',
+    target: 'API-Matched SDK Skeleton & AVB Bypass',
+    check: 'Verify platforms/android-<api> (>=30), encryptionkey.img, rom_data/build.prop & NO VerifiedBootParams.textproto',
+    threshold: 'Guest API-matched SDK skeleton + disabled AVB0 (flags=3)',
     onFailure: 'verify_portable_bundle.sh exits 1',
   },
   {
     id: 'portable-paths',
     stage: 'Stage 4: Portable VM',
     target: 'Start_PixelOS17.bat & Self-Contained AVD',
-    check: 'Relative %~dp0 pathing, adb start-server, -accel off, -no-snapshot-save/-load, fastboot.forceColdBoot=yes',
+    check: 'Relative %~dp0 pathing, -encryption-key, -no-cache, -accel off, -no-snapshot-save/-load, fastboot.forceColdBoot=yes',
     threshold: 'All required ROM bundle files & PE32+ binaries verified',
     onFailure: 'verify_portable_bundle.sh exits 1',
   },
@@ -356,10 +357,11 @@ jobs:
             portable/Start_PixelOS17.bat > "$PORTABLE_DIR/Start_PixelOS17.bat"
           unix2dos "$PORTABLE_DIR/Start_PixelOS17.bat" 2>/dev/null || sed -i 's/$/\\r/' "$PORTABLE_DIR/Start_PixelOS17.bat"
 
-          cat > "$PORTABLE_DIR/avd/PixelOS17.ini" << 'EOF'
+          API_LEVEL=$(grep -E '^ro\\.build\\.version\\.sdk=' "$PORTABLE_DIR/rom_data/build.prop" | head -n1 | cut -d= -f2 | tr -d '[:space:]')
+          cat > "$PORTABLE_DIR/avd/PixelOS17.ini" << EOF
           avd.ini.encoding=UTF-8
           path.rel=PixelOS17.avd
-          target=android-27
+          target=android-$API_LEVEL
           EOF
           sed -i 's/^[[:space:]]*//' "$PORTABLE_DIR/avd/PixelOS17.ini"
 
@@ -369,6 +371,7 @@ jobs:
           avd.ini.displayname=PixelOS 17 Portable
           avd.ini.encoding=UTF-8
           image.sysdir.1=rom_data/
+          disk.cachePartition=no
           disk.dataPartition.size=2048M
           fastboot.forceColdBoot=yes
           hw.accelerometer=yes
@@ -477,12 +480,18 @@ if "%~1"=="--post-boot" goto :post_boot
 if not exist "%ANDROID_SDK_HOME%\\.android" mkdir "%ANDROID_SDK_HOME%\\.android"
 if not exist "%ANDROID_AVD_HOME%\\PixelOS17.avd" mkdir "%ANDROID_AVD_HOME%\\PixelOS17.avd"
 
+:: Detect guest API level dynamically from rom_data\\build.prop (fallback 35)
+set "API_LEVEL=35"
+if exist "%ROM_DIR%\\build.prop" (
+    for /f "tokens=2 delims==" %%A in ('findstr /b "ro.build.version.sdk=" "%ROM_DIR%\\build.prop" 2^>nul') do set "API_LEVEL=%%A"
+)
+
 :: Keep PixelOS17.ini portable across any Windows drive/folder
 (
     echo avd.ini.encoding=UTF-8
     echo path=%ANDROID_AVD_HOME%\\PixelOS17.avd
     echo path.rel=PixelOS17.avd
-    echo target=android-27
+    echo target=android-%API_LEVEL%
 ) > "%ANDROID_AVD_HOME%\\PixelOS17.ini"
 
 if not exist "%EMU_EXE%" (
@@ -493,7 +502,7 @@ if not exist "%EMU_EXE%" (
 
 echo ============================================================================
 echo   PixelOS 17 Portable Android VM (Emulator v32.1.15 + SwiftShader + KSU)
-echo   Hardware Profile: ${config.vmCores} Cores / ${config.memoryMb} MB RAM / GPU: ${config.gpuBackend}
+echo   Hardware Profile: ${config.vmCores} Cores / ${config.memoryMb} MB RAM / GPU: ${config.gpuBackend} / API %API_LEVEL%
 echo ============================================================================
 echo.
 
@@ -520,6 +529,9 @@ if exist "%ADB_EXE%" (
 ${postBootSpawn}
 )
 
+set ENC_ARG=
+if exist "%ROM_DIR%\\encryptionkey.img" set ENC_ARG=-encryption-key "%ROM_DIR%\\encryptionkey.img"
+
 "%EMU_EXE%" ^
   -avd PixelOS17 ^
   -sysdir "%ROM_DIR%" ^
@@ -527,12 +539,14 @@ ${postBootSpawn}
   -ramdisk "%ROM_DIR%\\ramdisk_ksu.img" ^
   -system "%ROM_DIR%\\system.img" ^
   -vendor "%ROM_DIR%\\vendor.img" ^
+  %ENC_ARG% ^
   -data "%ROM_DIR%\\userdata.img" ^
+  -no-cache ^
   -cores ${config.vmCores} ^
   -memory ${config.memoryMb} ^
   -gpu ${config.gpuBackend} ^
   -accel off ^
-  -feature -EncryptUserData,-DynamicPartition,-SystemAsRoot,-WindowsHypervisorPlatform,-Vulkan ^
+  -feature -WindowsHypervisorPlatform,-Vulkan ^
   -no-snapshot -no-snapshot-save -no-snapshot-load ^
   ${noAnimFlag ? `${noAnimFlag} ^\n  ` : ''}${qemuFlag}
 
@@ -546,7 +560,7 @@ set "BOOT_VAL="
 for /f "delims=" %%A in ('"%ADB_EXE%" shell getprop sys.boot_completed 2^>nul') do set "BOOT_VAL=%%A"
 if "%BOOT_VAL%"=="1" goto :boot_ready
 set /a RETRIES+=1
-if %RETRIES% GEQ 240 exit /b 0
+if %RETRIES% GEQ 360 exit /b 0
 timeout /t 2 /nobreak >nul
 goto :wait_boot_loop
 
@@ -565,7 +579,7 @@ export function buildReadme(config: PipelineConfig): string {
 
 Generated by **PixelOS VM Studio**. Push this repository bundle to GitHub — **\`Build PixelOS 17 Portable Android VM\`** will trigger automatically on push to \`main\`/\`master\` (and can also be triggered manually via **Actions -> workflow_dispatch**):
 
-1. **\`Build PixelOS 17 Portable Android VM\`** (\`ubuntu-latest\`): Verifies HTTP 200 and bundles pinned Emulator \`v32.1.15\` (ARM64 TCG + SwiftShader DLLs forced in QEMU dir), dissects GSI into 2GB sparse \`userdata.img\`, sets up API 27 SDK skeleton without \`VerifiedBootParams.textproto\`, builds \`rom_data/ramdisk_stock.img\` & \`ramdisk_ksu.img\`, and fast-compresses (\`-mx=1\`) split \`< 1.9 GB\` 7z volumes to GitHub Releases.
+1. **\`Build PixelOS 17 Portable Android VM\`** (\`ubuntu-latest\`): Verifies HTTP 200 and bundles pinned Emulator \`v32.1.15\` (ARM64 TCG + SwiftShader DLLs forced in QEMU dir), dissects GSI into GPT+AVB0(disabled)+\`super\` \`system.img\` + 2GB sparse \`userdata.img\`, patches vendor/ramdisk \`fstab.ranchu\` & ADB setup, sets up API-matched SDK skeleton without \`VerifiedBootParams.textproto\`, builds \`rom_data/ramdisk_stock.img\` & \`ramdisk_ksu.img\`, and fast-compresses (\`-mx=1\`) split \`< 1.9 GB\` 7z volumes to GitHub Releases.
 2. **\`Build PixelOS Desktop Launcher (Windows x64)\`** (\`windows-latest\`): Downloads latest \`Genymobile/scrcpy\` win64 into \`tools/scrcpy/\`, compiles standalone \`PixelOS_Launcher.exe\` with PyInstaller, and publishes \`PixelOS_Launcher_Portable.zip\` to GitHub Releases.
 
 ## Configured Profile
@@ -585,7 +599,7 @@ export function getAllGeneratedFiles(config: PipelineConfig): GeneratedFileItem[
       language: 'yaml',
       executable: false,
       stage: 'Workflow 1 · Ubuntu ROM Builder',
-      description: 'Auto-runs on commit push & workflow_dispatch; bundles Emulator v32.1.15, SwiftShader, API 27 SDK, 2GB userdata, and -mx=1 split 7z.',
+      description: 'Auto-runs on commit push & workflow_dispatch; bundles Emulator v32.1.15, SwiftShader, GPT+super+vbmeta, API-matched SDK, 2GB userdata, and -mx=1 split 7z.',
       content: generateWorkflowYaml(config),
     },
     {
@@ -605,7 +619,7 @@ export function getAllGeneratedFiles(config: PipelineConfig): GeneratedFileItem[
       language: 'python',
       executable: false,
       stage: 'Desktop GUI · CustomTkinter + windnd',
-      description: 'Zero-install Windows launcher with Win32 Job Object anti-zombie guard, SwiftShader/-accel off, Scrcpy, Drag-and-Drop APK/XAPK, GSF ID, and +10GB resize2fs.',
+      description: 'Zero-install Windows launcher with Win32 Job Object guard, live QEMU kernel log streaming, SwiftShader/-accel off, Scrcpy, APK/XAPK installer, GSF ID, and +10GB resize2fs.',
       content: pixelosLauncherPy,
     },
     {
@@ -625,7 +639,7 @@ export function getAllGeneratedFiles(config: PipelineConfig): GeneratedFileItem[
       language: 'batch',
       executable: false,
       stage: 'Stage 4 · Self-Healing Startup Script',
-      description: 'Runs adb start-server, one-time NTFS compact /c, Emulator v32.1.15 SwiftShader/-accel off/-no-snapshot, and --post-boot automation.',
+      description: 'Runs adb start-server, NTFS compact /c, Emulator v32.1.15 SwiftShader/-encryption-key/-no-cache/-accel off, and --post-boot automation.',
       content: generateStartBatch(config),
     },
     {
@@ -644,8 +658,8 @@ export function getAllGeneratedFiles(config: PipelineConfig): GeneratedFileItem[
       label: 'resolve_sdk.py',
       language: 'python',
       executable: true,
-      stage: 'Stage 1 & 3 · Emulator v32.1.15 + KMI + SDK Skeleton',
-      description: 'Pins Emulator v32.1.15 (HTTP 200 checked), copies SwiftShader DLLs into QEMU dir, builds API 27 SDK skeleton, and matches tiann/KernelSU LKM.',
+      stage: 'Stage 1 & 3 · Emulator v32.1.15 + Super/Vendor + KMI',
+      description: 'Pins Emulator v32.1.15, patches vendor/ramdisk fstab & ADB setup, assembles GPT+AVB0+super system.img, builds API-matched SDK skeleton, and matches KernelSU LKM.',
       content: resolveSdkPy,
     },
     {
@@ -655,8 +669,18 @@ export function getAllGeneratedFiles(config: PipelineConfig): GeneratedFileItem[
       language: 'bash',
       executable: true,
       stage: 'Stage 2 · Partition Anatomy',
-      description: 'Handles sparse-to-raw simg2img, super.img detection, ext4/erofs magic check, and 2GB sparse userdata creation.',
+      description: 'Handles sparse-to-raw simg2img, super.img detection, ext4/erofs magic check -> gsi_system.raw, and 2GB encrypt/quota userdata creation.',
       content: inspectGsiSh,
+    },
+    {
+      id: 'lpmake-gpt-py',
+      path: 'scripts/lpmake_gpt.py',
+      label: 'lpmake_gpt.py',
+      language: 'python',
+      executable: true,
+      stage: 'Stage 2 & 3 · GPT + AVB0 + liblp Super Builder',
+      description: 'Pure-Python builder/extractor for GPT disks, disabled AVB0 vbmeta (flags=3), and liblp v10.0 super partitions.',
+      content: lpmakeGptPy,
     },
     {
       id: 'lpunpack-py',
@@ -675,7 +699,7 @@ export function getAllGeneratedFiles(config: PipelineConfig): GeneratedFileItem[
       language: 'bash',
       executable: true,
       stage: 'Stage 3 · KernelSU LKM Patcher',
-      description: 'Patches ramdisk_stock.img -> ramdisk_ksu.img via official ksud boot-patch --ramdisk and copies KernelSU.apk to tools/apk/.',
+      description: 'Patches ramdisk_stock.img -> ramdisk_ksu.img via official ksud boot-patch --ramdisk and validates fstab.ranchu & virtio_blk.ko.',
       content: patchKernelSuSh,
     },
     {
@@ -685,7 +709,7 @@ export function getAllGeneratedFiles(config: PipelineConfig): GeneratedFileItem[
       language: 'bash',
       executable: true,
       stage: 'Stage 4 · Integrity Gate',
-      description: 'Strict assertion suite checking PE32+ binaries, SwiftShader DLLs in QEMU dir, API 27 SDK skeleton, absent AVB textproto, and 2GB userdata.',
+      description: 'Strict assertion suite checking PE32+ binaries, SwiftShader DLLs, GPT+AVB0+super system.img, API-matched SDK, absent AVB textproto, and 2GB userdata.',
       content: verifyBundleSh,
     },
     {

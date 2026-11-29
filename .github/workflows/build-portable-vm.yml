@@ -169,10 +169,11 @@ jobs:
             portable/Start_PixelOS17.bat > "$PORTABLE_DIR/Start_PixelOS17.bat"
           unix2dos "$PORTABLE_DIR/Start_PixelOS17.bat" 2>/dev/null || sed -i 's/$/\r/' "$PORTABLE_DIR/Start_PixelOS17.bat"
 
-          cat > "$PORTABLE_DIR/avd/PixelOS17.ini" << 'EOF'
+          API_LEVEL=$(grep -E '^ro\.build\.version\.sdk=' "$PORTABLE_DIR/rom_data/build.prop" | head -n1 | cut -d= -f2 | tr -d '[:space:]')
+          cat > "$PORTABLE_DIR/avd/PixelOS17.ini" << EOF
           avd.ini.encoding=UTF-8
           path.rel=PixelOS17.avd
-          target=android-27
+          target=android-$API_LEVEL
           EOF
           sed -i 's/^[[:space:]]*//' "$PORTABLE_DIR/avd/PixelOS17.ini"
 
@@ -182,6 +183,7 @@ jobs:
           avd.ini.displayname=PixelOS 17 Portable
           avd.ini.encoding=UTF-8
           image.sysdir.1=rom_data/
+          disk.cachePartition=no
           disk.dataPartition.size=2048M
           fastboot.forceColdBoot=yes
           hw.accelerometer=yes

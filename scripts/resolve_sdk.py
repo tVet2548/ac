@@ -6,20 +6,35 @@ Resolves and prepares Windows x64 Portable VM components:
 2. Latest Windows platform-tools (placed under emulator/platform-tools/adb.exe)
 3. Official AOSP ARM64 (arm64-v8a) system image into rom_data/ with a GKI kernel whose
    exact KMI matches an available prebuilt LKM module in official tiann/KernelSU releases
-4. Minimal API 27 SDK skeleton & AVB-free rom_data metadata (omits VerifiedBootParams.textproto).
+4. Extracts & patches vendor/ramdisk (strips conflicting product/system_ext mounts,
+   relocates init.ranchu.adb.setup.sh -> /vendor/bin with SELinux xattr, enables ADB props),
+   assembles GPT+AVB(disabled)+super rom_data/system.img + GPT rom_data/vendor.img,
+   and writes matching API-level SDK skeleton (omitting VerifiedBootParams.textproto).
 """
+from __future__ import annotations
+
 import argparse
+import gzip
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
+import sys
+import tempfile
 import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import lpmake_gpt  # noqa: E402
 
 PINNED_EMULATOR_CANDIDATES = [
     ("32.1.15", "https://dl.google.com/android/repository/emulator-windows_x64-10696886.zip"),
@@ -323,16 +338,359 @@ def fetch_official_ksu_assets(kmi: str) -> dict | None:
     return None
 
 
-def write_sdk_skeleton(portable_dir: str, rom_data_out: str) -> None:
-    """Pre-creates minimal Android API 27 SDK metadata and removes AVB params."""
+# ==============================================================================
+# Multi-Stream Ramdisk (LZ4 Legacy / Frame / Gzip / CPIO) & Vendor Patch Helpers
+# ==============================================================================
+def _lz4_decompress_block(src: bytes) -> bytes:
+    out = bytearray()
+    i = 0
+    n = len(src)
+    while i < n:
+        token = src[i]
+        i += 1
+        lit_len = token >> 4
+        if lit_len == 15:
+            while i < n:
+                b = src[i]
+                i += 1
+                lit_len += b
+                if b != 255:
+                    break
+        out.extend(src[i : i + lit_len])
+        i += lit_len
+        if i >= n:
+            break
+        offset = src[i] | (src[i + 1] << 8)
+        i += 2
+        if offset == 0:
+            raise ValueError("Invalid LZ4 offset 0")
+        match_len = (token & 0x0F) + 4
+        if (token & 0x0F) == 15:
+            while i < n:
+                b = src[i]
+                i += 1
+                match_len += b
+                if b != 255:
+                    break
+        start = len(out) - offset
+        for j in range(match_len):
+            out.append(out[start + j])
+    return bytes(out)
+
+
+def _decode_ramdisk_streams(raw: bytes) -> list[bytes]:
+    """Decodes concatenated LZ4-legacy, LZ4-frame, gzip, or raw CPIO streams."""
+    if raw.startswith(b"\x02\x21\x4c\x18"):
+        streams: list[bytes] = []
+        pos = 0
+        while pos + 4 <= len(raw) and raw[pos : pos + 4] == b"\x02\x21\x4c\x18":
+            pos += 4
+            cur = bytearray()
+            while pos + 4 <= len(raw):
+                if raw[pos : pos + 4] == b"\x02\x21\x4c\x18":
+                    break
+                blk_sz = struct.unpack_from("<I", raw, pos)[0]
+                if blk_sz == 0 or blk_sz > 8 * 1024 * 1024 or pos + 4 + blk_sz > len(raw):
+                    break
+                pos += 4
+                cur.extend(_lz4_decompress_block(raw[pos : pos + blk_sz]))
+                pos += blk_sz
+            streams.append(bytes(cur))
+        return streams
+    if raw.startswith(b"\x04\x22\x4d\x18"):
+        proc = subprocess.run(["lz4", "-d", "-c"], input=raw, capture_output=True, check=True)
+        return [proc.stdout]
+    if raw.startswith(b"\x1f\x8b"):
+        return [gzip.decompress(raw)]
+    if raw.startswith(b"070701"):
+        return [raw]
+    raise RuntimeError(f"Unsupported ramdisk magic: {raw[:8].hex()}")
+
+
+def _parse_cpio_newc(blob: bytes) -> list[tuple[list[int], str, bytes]]:
+    entries: list[tuple[list[int], str, bytes]] = []
+    pos = 0
+    n = len(blob)
+    while pos + 110 <= n:
+        hdr = blob[pos : pos + 110]
+        if hdr[:6] != b"070701":
+            pos += 1
+            continue
+        vals = [int(hdr[6 + i * 8 : 6 + (i + 1) * 8], 16) for i in range(13)]
+        fsize = vals[6]
+        namesize = vals[11]
+        name_start = pos + 110
+        name_bytes = blob[name_start : name_start + namesize]
+        name = name_bytes.rstrip(b"\x00").decode("utf-8", errors="replace")
+        data_start = (name_start + namesize + 3) & ~3
+        data_end = data_start + fsize
+        pos = (data_end + 3) & ~3
+        if name == "TRAILER!!!":
+            continue
+        entries.append((vals, name, blob[data_start:data_end]))
+    return entries
+
+
+def _build_cpio_newc(entries: list[tuple[list[int], str, bytes]]) -> bytes:
+    out = bytearray()
+    for vals, name, data in entries:
+        name_b = name.encode("utf-8") + b"\x00"
+        vals_out = list(vals)
+        vals_out[6] = len(data)
+        vals_out[11] = len(name_b)
+        vals_out[12] = 0
+        hdr = b"070701" + "".join(f"{v:08x}" for v in vals_out).encode("ascii")
+        out.extend(hdr)
+        out.extend(name_b)
+        while len(out) % 4 != 0:
+            out.append(0)
+        out.extend(data)
+        while len(out) % 4 != 0:
+            out.append(0)
+    trailer_name = b"TRAILER!!!\x00"
+    trailer_vals = [0] * 13
+    trailer_vals[3] = 1
+    trailer_vals[11] = len(trailer_name)
+    out.extend(b"070701" + "".join(f"{v:08x}" for v in trailer_vals).encode("ascii"))
+    out.extend(trailer_name)
+    while len(out) % 512 != 0:
+        out.append(0)
+    return bytes(out)
+
+
+def filter_fstab_for_gsi(fstab_text: str, keep_system_dlkm: bool) -> str:
+    """
+    Removes product and system_ext logical mount entries so the GSI's bundled
+    /system/product and /system/system_ext are never shadowed or failed in first_stage_init.
+    """
+    drop_parts = {"product", "/product", "system_ext", "/system_ext"}
+    if not keep_system_dlkm:
+        drop_parts.update({"system_dlkm", "/system_dlkm"})
+
+    kept_lines: list[str] = []
+    removed = 0
+    for line in fstab_text.splitlines():
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#"):
+            cols = stripped.split()
+            if len(cols) >= 2 and (cols[0] in drop_parts or cols[1] in drop_parts):
+                removed += 1
+                continue
+        kept_lines.append(line)
+    print(f"Filtered fstab.ranchu: removed {removed} conflicting logical partition mount line(s).")
+    return "\n".join(kept_lines) + "\n"
+
+
+def patch_ramdisk_fstab(ramdisk_path: str, filtered_fstab: bytes) -> None:
+    raw = Path(ramdisk_path).read_bytes()
+    streams = _decode_ramdisk_streams(raw)
+    all_entries: list[tuple[list[int], str, bytes]] = []
+    for s in streams:
+        all_entries.extend(_parse_cpio_newc(s))
+
+    replaced = False
+    new_entries: list[tuple[list[int], str, bytes]] = []
+    for vals, name, data in all_entries:
+        if name in ("first_stage_ramdisk/fstab.ranchu", "fstab.ranchu"):
+            new_entries.append((vals, name, filtered_fstab))
+            replaced = True
+        else:
+            new_entries.append((vals, name, data))
+
+    if not replaced:
+        vals = [0, 0o100644, 0, 0, 1, 0, len(filtered_fstab), 0, 0, 0, 0, 0, 0]
+        new_entries.append((vals, "first_stage_ramdisk/fstab.ranchu", filtered_fstab))
+
+    cpio_bytes = _build_cpio_newc(new_entries)
+    if shutil.which("lz4"):
+        proc = subprocess.run(["lz4", "-l", "-c"], input=cpio_bytes, capture_output=True, check=True)
+        Path(ramdisk_path).write_bytes(proc.stdout)
+        print(f"Repacked {ramdisk_path} as single-stream LZ4-legacy ({len(proc.stdout)} bytes, entries={len(new_entries)}).")
+    else:
+        gz_bytes = gzip.compress(cpio_bytes, mtime=0)
+        Path(ramdisk_path).write_bytes(gz_bytes)
+        print(f"Repacked {ramdisk_path} as gzip ({len(gz_bytes)} bytes, entries={len(new_entries)}).")
+
+
+def _debugfs_cat(ext4_path: str, inner_path: str) -> bytes:
+    proc = subprocess.run(
+        ["debugfs", "-R", f"cat {inner_path}", ext4_path],
+        capture_output=True,
+        check=False,
+    )
+    return proc.stdout
+
+
+def _debugfs_get_selinux(ext4_path: str, inner_path: str, default_ctx: str) -> str:
+    proc = subprocess.run(
+        ["debugfs", "-R", f"ea_get {inner_path} security.selinux", ext4_path],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    m = re.search(r'"(u:object_r:[^"\\]+)', proc.stdout or "")
+    return m.group(1) if m else default_ctx
+
+
+def _debugfs_write_file(
+    ext4_path: str,
+    inner_path: str,
+    content: bytes,
+    mode_octal: str,
+    uid: int,
+    gid: int,
+    selinux_ctx: str,
+) -> None:
+    with tempfile.NamedTemporaryFile(delete=False) as tf:
+        tf.write(content)
+        tmp_host = tf.name
+    try:
+        cmds = "\n".join(
+            [
+                f"rm {inner_path}",
+                f"write {tmp_host} {inner_path}",
+                f"set_inode_field {inner_path} mode {mode_octal}",
+                f"set_inode_field {inner_path} uid {uid}",
+                f"set_inode_field {inner_path} gid {gid}",
+                f'ea_set {inner_path} security.selinux "{selinux_ctx}\\000"',
+            ]
+        ) + "\n"
+        subprocess.run(["debugfs", "-w", ext4_path], input=cmds, text=True, capture_output=True, check=True)
+    finally:
+        if os.path.exists(tmp_host):
+            os.remove(tmp_host)
+
+
+def extract_adb_setup_script(system_ext_img: str | None) -> bytes:
+    fallback = b"#!/system/bin/sh\nsetprop sys.usb.config adb\n"
+    if not system_ext_img or not os.path.isfile(system_ext_img):
+        return fallback
+
+    with open(system_ext_img, "rb") as f:
+        hdr = f.read(2048)
+
+    if len(hdr) >= 1082 and hdr[1080:1082] == b"\x53\xef":
+        data = _debugfs_cat(system_ext_img, "bin/init.ranchu.adb.setup.sh")
+        if data.startswith(b"#!"):
+            print(f"Extracted bin/init.ranchu.adb.setup.sh from ext4 system_ext ({len(data)} bytes).")
+            return data
+    elif len(hdr) >= 1028 and hdr[1024:1028] == b"\xe2\xe1\xf5\xe0" and shutil.which("extract.erofs"):
+        with tempfile.TemporaryDirectory() as tmpd:
+            subprocess.run(
+                ["extract.erofs", "-i", system_ext_img, "-o", tmpd, "-x", "bin/init.ranchu.adb.setup.sh"],
+                capture_output=True,
+                check=False,
+            )
+            candidate = Path(tmpd) / "bin" / "init.ranchu.adb.setup.sh"
+            if candidate.is_file():
+                data = candidate.read_bytes()
+                print(f"Extracted bin/init.ranchu.adb.setup.sh from erofs system_ext ({len(data)} bytes).")
+                return data
+    return fallback
+
+
+def patch_vendor_ext4(
+    vendor_part_path: str,
+    keep_system_dlkm: bool,
+    adb_setup_script: bytes,
+) -> bytes:
+    """
+    Patches vendor partition ext4 in-place via debugfs and returns filtered fstab.ranchu bytes.
+    """
+    with open(vendor_part_path, "rb") as f:
+        f.seek(1080)
+        magic = f.read(2)
+    if magic != b"\x53\xef":
+        raise RuntimeError(f"Expected ext4 vendor partition, got magic {magic.hex()}")
+
+    orig_fstab = _debugfs_cat(vendor_part_path, "etc/fstab.ranchu").decode("utf-8", errors="replace")
+    if not orig_fstab.strip():
+        raise RuntimeError("vendor etc/fstab.ranchu was empty or unreadable")
+    filtered_fstab_bytes = filter_fstab_for_gsi(orig_fstab, keep_system_dlkm=keep_system_dlkm).encode("utf-8")
+
+    fstab_ctx = _debugfs_get_selinux(vendor_part_path, "etc/fstab.ranchu", "u:object_r:vendor_configs_file:s0")
+    _debugfs_write_file(vendor_part_path, "etc/fstab.ranchu", filtered_fstab_bytes, "0100644", 0, 0, fstab_ctx)
+
+    # Relocate /system_ext/bin/init.ranchu.adb.setup.sh -> /vendor/bin/init.ranchu.adb.setup.sh
+    _debugfs_write_file(
+        vendor_part_path,
+        "bin/init.ranchu.adb.setup.sh",
+        adb_setup_script,
+        "0100755",
+        0,
+        2000,
+        "u:object_r:goldfish_system_setup_exec:s0",
+    )
+
+    rc_ctx = _debugfs_get_selinux(vendor_part_path, "etc/init/hw/init.ranchu.rc", "u:object_r:vendor_configs_file:s0")
+    rc_text = _debugfs_cat(vendor_part_path, "etc/init/hw/init.ranchu.rc").decode("utf-8", errors="replace")
+    if "/system_ext/bin/init.ranchu.adb.setup.sh" in rc_text:
+        rc_text = rc_text.replace(
+            "/system_ext/bin/init.ranchu.adb.setup.sh",
+            "/vendor/bin/init.ranchu.adb.setup.sh",
+        )
+        _debugfs_write_file(
+            vendor_part_path,
+            "etc/init/hw/init.ranchu.rc",
+            rc_text.encode("utf-8"),
+            "0100644",
+            0,
+            0,
+            rc_ctx,
+        )
+
+    fc_ctx = _debugfs_get_selinux(
+        vendor_part_path, "etc/selinux/vendor_file_contexts", "u:object_r:vendor_configs_file:s0"
+    )
+    fc_text = _debugfs_cat(vendor_part_path, "etc/selinux/vendor_file_contexts").decode("utf-8", errors="replace")
+    if "/vendor/bin/init\\.ranchu\\.adb\\.setup\\.sh" not in fc_text:
+        fc_text = fc_text.rstrip("\n") + "\n/vendor/bin/init\\.ranchu\\.adb\\.setup\\.sh\tu:object_r:goldfish_system_setup_exec:s0\n"
+        _debugfs_write_file(
+            vendor_part_path,
+            "etc/selinux/vendor_file_contexts",
+            fc_text.encode("utf-8"),
+            "0100644",
+            0,
+            0,
+            fc_ctx,
+        )
+
+    bp_ctx = _debugfs_get_selinux(vendor_part_path, "build.prop", "u:object_r:vendor_file:s0")
+    bp_text = _debugfs_cat(vendor_part_path, "build.prop").decode("utf-8", errors="replace")
+    bp_lines = [ln for ln in bp_text.splitlines() if not ln.startswith(("persist.sys.usb.config=", "sys.usb.config=", "ro.adb.secure=", "ro.debuggable="))]
+    bp_lines.extend([
+        "persist.sys.usb.config=adb",
+        "sys.usb.config=adb",
+        "ro.adb.secure=0",
+        "ro.debuggable=1",
+    ])
+    _debugfs_write_file(
+        vendor_part_path,
+        "build.prop",
+        ("\n".join(bp_lines) + "\n").encode("utf-8"),
+        "0100644",
+        0,
+        0,
+        bp_ctx,
+    )
+
+    fsck = subprocess.run(["e2fsck", "-fy", vendor_part_path], capture_output=True, text=True, check=False)
+    if fsck.returncode >= 4:
+        raise RuntimeError(f"e2fsck failed on patched vendor partition (rc={fsck.returncode}): {fsck.stdout} {fsck.stderr}")
+    print(f"Patched vendor partition cleanly (e2fsck rc={fsck.returncode}).")
+    return filtered_fstab_bytes
+
+
+def write_sdk_skeleton(portable_dir: str, rom_data_out: str, api_level: int) -> None:
+    """Pre-creates Android API-matched SDK metadata and removes VerifiedBootParams.textproto."""
     portable_path = Path(portable_dir)
 
-    platforms_27 = portable_path / "platforms" / "android-27"
-    platforms_27.mkdir(parents=True, exist_ok=True)
-    (platforms_27 / "source.properties").write_text(
+    platforms_dir = portable_path / "platforms" / f"android-{api_level}"
+    platforms_dir.mkdir(parents=True, exist_ok=True)
+    (platforms_dir / "source.properties").write_text(
         "Pkg.UserSrc=false\n"
         "Pkg.Revision=1\n"
-        "AndroidVersion.ApiLevel=27\n",
+        f"AndroidVersion.ApiLevel={api_level}\n",
         encoding="utf-8",
     )
 
@@ -348,13 +706,13 @@ def write_sdk_skeleton(portable_dir: str, rom_data_out: str) -> None:
     rom_path.mkdir(parents=True, exist_ok=True)
     (rom_path / "source.properties").write_text(
         "Pkg.Revision=1\n"
-        "AndroidVersion.ApiLevel=27\n"
+        f"AndroidVersion.ApiLevel={api_level}\n"
         "SystemImage.Abi=arm64-v8a\n"
         "SystemImage.TagId=default\n",
         encoding="utf-8",
     )
     (rom_path / "build.prop").write_text(
-        "ro.build.version.sdk=27\n"
+        f"ro.build.version.sdk={api_level}\n"
         "ro.product.cpu.abi=arm64-v8a\n",
         encoding="utf-8",
     )
@@ -362,7 +720,10 @@ def write_sdk_skeleton(portable_dir: str, rom_data_out: str) -> None:
     avb_file = rom_path / "VerifiedBootParams.textproto"
     if avb_file.exists():
         avb_file.unlink()
-    print("Created API 27 SDK skeleton (platforms/android-27, platform-tools, rom_data) and omitted VerifiedBootParams.textproto.")
+    print(
+        f"Created API {api_level} SDK skeleton (platforms/android-{api_level}, platform-tools, rom_data) "
+        "and omitted VerifiedBootParams.textproto."
+    )
 
 
 def main() -> None:
@@ -406,7 +767,6 @@ def main() -> None:
 
         if emu_exe.is_file() and qemu_matches and swift_egl.is_file() and swift_gles2.is_file():
             qemu_dir = qemu_matches[0].parent
-            # Force SwiftShader DLLs into QEMU binary dir so Windows DLL loader never loads gles_angle
             shutil.copy2(swift_egl, qemu_dir / "libEGL.dll")
             shutil.copy2(swift_gles2, qemu_dir / "libGLESv2.dll")
             print(f"Verified pinned Emulator v{emu_ver}: emulator.exe & {qemu_matches[0].relative_to(emu_path)}")
@@ -430,7 +790,6 @@ def main() -> None:
     print(f"Found Windows platform-tools v{pt_ver}: {pt_url}")
     pt_zip = os.path.join(args.workdir, "platform-tools-windows.zip")
     download_file(pt_url, pt_zip, pt_sha1)
-    # Extract platform-tools inside emulator/platform-tools/ matching unified portable layout
     with zipfile.ZipFile(pt_zip, "r") as zf:
         zf.extractall(emu_out)
     os.remove(pt_zip)
@@ -462,10 +821,10 @@ def main() -> None:
         raise RuntimeError(f"No arm64-v8a system images found for APIs {api_order}")
 
     matched = None
+    extract_tmp = os.path.join(args.workdir, "sysimg_tmp")
     for cand in candidates:
         print(f"Testing system-image [{cand['source']}] API {cand['api']} ({cand['path']})...")
         img_zip = os.path.join(args.workdir, "sysimg.zip")
-        extract_tmp = os.path.join(args.workdir, "sysimg_tmp")
         if os.path.exists(extract_tmp):
             shutil.rmtree(extract_tmp)
         os.makedirs(extract_tmp, exist_ok=True)
@@ -481,6 +840,7 @@ def main() -> None:
                     "vendor.img",
                     "encryptionkey.img",
                     "advancedFeatures.ini",
+                    "system.img",
                 ):
                     with zf.open(member) as src, open(os.path.join(extract_tmp, base), "wb") as dst:
                         shutil.copyfileobj(src, dst)
@@ -502,9 +862,10 @@ def main() -> None:
         ksu_assets = fetch_official_ksu_assets(kmi)
         if ksu_assets:
             print(f"Matched KMI '{kmi}' with official tiann/KernelSU {ksu_assets['tag']}!")
-            for fname in os.listdir(extract_tmp):
-                shutil.move(os.path.join(extract_tmp, fname), os.path.join(rom_data_out, fname))
-            shutil.rmtree(extract_tmp)
+            for fname in ("kernel-ranchu", "ramdisk.img", "encryptionkey.img", "advancedFeatures.ini"):
+                src_f = os.path.join(extract_tmp, fname)
+                if os.path.isfile(src_f):
+                    shutil.move(src_f, os.path.join(rom_data_out, fname))
             matched = {"kmi": kmi, "api": cand["api"], "source": cand["source"], **ksu_assets}
             break
         else:
@@ -514,15 +875,67 @@ def main() -> None:
     if not matched:
         raise RuntimeError("Could not find any AOSP/Google APIs ARM64 kernel matching tiann/KernelSU LKM releases.")
 
-    for req in ("kernel-ranchu", "ramdisk.img", "vendor.img"):
+    print("=== Step 3: Patching vendor/ramdisk and assembling GPT+AVB(disabled)+super system.img ===")
+    aosp_system = os.path.join(extract_tmp, "system.img")
+    aosp_vendor = os.path.join(extract_tmp, "vendor.img")
+    super_parts: dict[str, str] = {}
+    if os.path.isfile(aosp_system):
+        super_parts = lpmake_gpt.extract_super_partitions(aosp_system, ["system_dlkm", "system_ext"], extract_tmp)
+        os.remove(aosp_system)
+
+    adb_setup_script = extract_adb_setup_script(super_parts.get("system_ext"))
+    if "system_ext" in super_parts and os.path.isfile(super_parts["system_ext"]):
+        os.remove(super_parts["system_ext"])
+
+    vendor_part_path = os.path.join(extract_tmp, "vendor_part.img")
+    if not os.path.isfile(aosp_vendor):
+        raise RuntimeError("AOSP system-image did not provide vendor.img")
+    if not lpmake_gpt.extract_gpt_partition(aosp_vendor, "vendor", vendor_part_path):
+        shutil.move(aosp_vendor, vendor_part_path)
+    else:
+        os.remove(aosp_vendor)
+
+    system_dlkm_path = super_parts.get("system_dlkm")
+    has_system_dlkm = bool(system_dlkm_path and os.path.isfile(system_dlkm_path))
+
+    filtered_fstab = patch_vendor_ext4(
+        vendor_part_path,
+        keep_system_dlkm=has_system_dlkm,
+        adb_setup_script=adb_setup_script,
+    )
+    lpmake_gpt.wrap_single_gpt("vendor", vendor_part_path, os.path.join(rom_data_out, "vendor.img"))
+
+    ramdisk_img = os.path.join(rom_data_out, "ramdisk.img")
+    if not os.path.isfile(ramdisk_img):
+        raise RuntimeError(f"Missing ramdisk.img at {ramdisk_img}")
+    patch_ramdisk_fstab(ramdisk_img, filtered_fstab)
+    shutil.copy2(ramdisk_img, os.path.join(rom_data_out, "ramdisk_stock.img"))
+
+    gsi_system = os.path.join(rom_data_out, "gsi_system.raw")
+    if not os.path.isfile(gsi_system):
+        raise RuntimeError(f"Missing raw GSI partition at {gsi_system} (run inspect_gsi.sh first)")
+
+    dyn_parts: list[tuple[str, str]] = [
+        ("system", gsi_system),
+        ("vendor", vendor_part_path),
+    ]
+    if has_system_dlkm and system_dlkm_path:
+        dyn_parts.append(("system_dlkm", system_dlkm_path))
+
+    lpmake_gpt.build_super_and_gpt(dyn_parts, os.path.join(rom_data_out, "system.img"))
+
+    for transient in (gsi_system, vendor_part_path, system_dlkm_path):
+        if transient and os.path.isfile(transient):
+            os.remove(transient)
+    if os.path.exists(extract_tmp):
+        shutil.rmtree(extract_tmp)
+
+    for req in ("kernel-ranchu", "ramdisk_stock.img", "system.img", "vendor.img", "encryptionkey.img"):
         p = os.path.join(rom_data_out, req)
         if not os.path.isfile(p) or os.path.getsize(p) == 0:
             raise RuntimeError(f"Missing or empty required kernel/partition file: {p}")
 
-    write_sdk_skeleton(args.portable_dir, rom_data_out)
-
-    # Preserve unpatched stock ramdisk before KernelSU patching
-    shutil.copy2(os.path.join(rom_data_out, "ramdisk.img"), os.path.join(rom_data_out, "ramdisk_stock.img"))
+    write_sdk_skeleton(args.portable_dir, rom_data_out, int(matched["api"]))
 
     download_file(matched["ko_url"], os.path.join(args.ksu_workdir, "kernelsu.ko"))
     download_file(matched["ksud_url"], os.path.join(args.ksu_workdir, "ksud"))
@@ -537,4 +950,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-

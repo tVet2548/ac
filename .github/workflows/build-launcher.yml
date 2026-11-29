@@ -124,6 +124,7 @@ jobs:
             "watchdog_enabled": true,
             "auto_scrcpy": true,
             "scrcpy_no_audio": false,
+            "show_qemu_window": false,
             "scrcpy_bitrate": "8M",
             "scrcpy_max_fps": 60
           }

@@ -70,12 +70,18 @@ VERIFY_LIST=$(cpio -t < "$TEST_CPIO" 2>/dev/null)
 echo "=== Patched ramdisk_ksu.img cpio entries (filtered) ==="
 echo "$VERIFY_LIST" | grep -E '^(init|init\.real|kernelsu\.ko)$' || true
 
-for required_entry in "init" "init.real" "kernelsu.ko"; do
+for required_entry in "init" "init.real" "kernelsu.ko" "first_stage_ramdisk/fstab.ranchu" "lib/modules/virtio_blk.ko"; do
   if ! echo "$VERIFY_LIST" | grep -qx "$required_entry"; then
     echo "ERROR: Patched ramdisk_ksu.img verification failed for '$required_entry'!"
     exit 1
   fi
 done
+
+if cpio -i --to-stdout "first_stage_ramdisk/fstab.ranchu" < "$TEST_CPIO" 2>/dev/null | grep -qE '^[[:space:]]*(product|system_ext)[[:space:]]'; then
+  echo "ERROR: Patched ramdisk_ksu.img first_stage_ramdisk/fstab.ranchu still references product/system_ext!"
+  exit 1
+fi
+rm -f "$TEST_CPIO"
 
 APK_SRC=$(find "$KSU_WORKDIR" -maxdepth 1 -type f -name 'KernelSU_*.apk' | head -n1)
 if [ -z "$APK_SRC" ] || [ ! -f "$APK_SRC" ]; then

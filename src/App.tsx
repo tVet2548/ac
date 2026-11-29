@@ -111,46 +111,46 @@ export default function App() {
         id: 2,
         title: '02. GSI Dissection & 2GB Userdata',
         summary:
-          'Detects Android Sparse header (0xED26FF3A) and converts via simg2img, unpacks dynamic super.img (0x616c4467) if present, verifies ext4/erofs superblock, and formats a 2 GB userdata.img (~7.5 GB total extracted).',
+          'Converts sparse GSI via simg2img, unpacks super.img if present, verifies ext4/erofs superblock -> gsi_system.raw, and formats a 2 GB encrypt/quota userdata.img.',
         inputs: 'gsi_input.img (decompressed raw or sparse)',
-        outputs: 'rom_data/system.img · rom_data/userdata.img (2 GB virtual cap)',
+        outputs: 'rom_data/gsi_system.raw · rom_data/userdata.img (2 GB virtual cap)',
         commands: [
           'simg2img gsi_input.img gsi_raw.img && rm -f gsi_input.img',
           'python3 scripts/lpunpack.py gsi_raw.img rom_data system',
-          'truncate -s 2G userdata.img && mkfs.ext4 -F -L data userdata.img',
+          'truncate -s 2G userdata.img && mkfs.ext4 -F -b 4096 -O encrypt,quota -L data userdata.img',
         ],
         criticalGuard:
           'Prevents Windows 7-Zip sparse expansion bloat; first-boot Start_PixelOS17.bat runs NTFS compact /c.',
       },
       {
         id: 3,
-        title: '03. Dual Ramdisks & KernelSU LKM',
+        title: '03. Super/GPT Assembly & KernelSU LKM',
         summary:
-          'Preserves rom_data/ramdisk_stock.img for Stock mode, extracts Linux KMI from kernel-ranchu, fetches matching tiann/KernelSU LKM, and builds rom_data/ramdisk_ksu.img + tools/apk/KernelSU.apk.',
+          'Patches vendor/ramdisk fstab.ranchu & ADB setup, builds GPT+AVB0(flags=3)+super system.img, extracts Linux KMI from kernel-ranchu, and patches ramdisk_ksu.img + KernelSU.apk.',
         inputs: `GKI Policy: ${config.gkiPreference}`,
-        outputs: 'rom_data/ramdisk_stock.img · rom_data/ramdisk_ksu.img · tools/apk/KernelSU.apk',
+        outputs: 'rom_data/system.img (GPT+super) · ramdisk_stock.img · ramdisk_ksu.img',
         commands: [
-          'Extract KMI from kernel-ranchu (android15-6.6 -> fallback android14-6.1)',
+          'Patch vendor/ramdisk fstab.ranchu (strip product/system_ext) & relocate init.ranchu.adb.setup.sh',
+          'python3 scripts/lpmake_gpt.py build-super-gpt -> GPT+AVB0(disabled)+super system.img',
           'ksud boot-patch -b ramdisk_stock.img -m kernelsu.ko --kmi "$KMI" --ramdisk --out-name ramdisk_ksu.img',
-          'cpio -t < verify_ramdisk.cpio | grep -qxE "init|init.real|kernelsu.ko"',
         ],
         criticalGuard:
-          'Strictly uses upstream tiann/KernelSU; preserves both Stock & Rooted ramdisks for instant GUI switching.',
+          'Preserves both Stock & Rooted ramdisks with clean fstab.ranchu and lib/modules/virtio_blk.ko.',
       },
       {
         id: 4,
-        title: '04. API 27 SDK, Start_PixelOS17 & Fast 7z',
+        title: '04. Dynamic SDK, Start_PixelOS17 & Fast 7z',
         summary:
-          'Writes API 27 SDK skeleton without VerifiedBootParams.textproto, builds self-healing Start_PixelOS17.bat (-accel off, -memory 3072, -no-snapshot-save/-load), and packs fast -mx=1 split 7z volumes on push & dispatch.',
+          'Writes API-matched SDK skeleton without VerifiedBootParams.textproto, builds Start_PixelOS17.bat (-encryption-key, -no-cache, -accel off), and packs fast -mx=1 split 7z volumes.',
         inputs: `${config.vmCores} Cores · ${config.memoryMb} MB · -gpu ${config.gpuBackend}`,
         outputs: `Start_PixelOS17.bat + PixelOS_Launcher_Portable.zip + PixelOS17_Portable.7z.001+`,
         commands: [
-          'Start_PixelOS17.bat -> adb start-server + compact /c + -accel off -gpu swiftshader_indirect',
+          'Start_PixelOS17.bat -> adb start-server + compact /c + -encryption-key -no-cache -accel off',
           `scrcpy.exe --video-codec=h264 --max-fps=60 --video-bit-rate=8M --render-driver=direct3d`,
           `7z a -t7z -mx=1 -mmt=on -v${config.splitVolumeMb}m PixelOS17_Portable.7z PixelOS17_Portable`,
         ],
         criticalGuard:
-          'Auto-triggers on push to main/master; verifies PE32+ binaries, absent AVB textproto, and every .7z.* part < 1.9 GB.',
+          'Auto-triggers on push to main/master; verifies PE32+ binaries, GPT+AVB0+super, absent AVB textproto, and every .7z.* part < 1.9 GB.',
       },
     ],
     [config],
