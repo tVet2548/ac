@@ -144,9 +144,9 @@ export const ASSERTION_MATRIX: AssertionRule[] = [
     id: 'ramdisk-cpio',
     stage: 'Stage 3: KernelSU',
     target: 'rom_data/ramdisk_stock.img & ramdisk_ksu.img',
-    check: 'Preserve ramdisk_stock.img + ksud boot-patch -> assert init, init.real, kernelsu.ko',
+    check: 'Preserve ramdisk_stock.img + ksud boot-patch --ramdisk -> assert init, init.real, kernelsu.ko',
     threshold: 'Both Stock & KSU ramdisks present and verified',
-    onFailure: 'exit 1 if any entry missing after recompression',
+    onFailure: 'exit 1 if any entry missing after patching',
   },
   {
     id: 'portable-paths',
