@@ -161,7 +161,7 @@ export const ASSERTION_MATRIX: AssertionRule[] = [
     id: 'portable-paths',
     stage: 'Stage 4: Portable VM',
     target: 'Direct qemu-system-aarch64.exe Launch & Self-Contained AVD',
-    check: 'Bypass emulator.exe API>=28 check; set PATH(swiftshader/qt/lib64), QT_QPA_PLATFORM_PLUGIN_PATH, QT_OPENGL=software, -encryption-key, -accel off',
+    check: 'Bypass emulator.exe API>=28 check; pass -no-window and -qemu -machine type=virt (gpex-pcihost + Ranchu DT); set Qt/lib64 env & -accel off',
     threshold: 'All required ROM bundle files, Qt/lib64 DLLs & PE32+ binaries verified',
     onFailure: 'verify_portable_bundle.sh exits 1',
   },
@@ -185,7 +185,7 @@ export const ASSERTION_MATRIX: AssertionRule[] = [
 
 export function generateWorkflowYaml(config: PipelineConfig): string {
   const noAnimFlag = config.disableBootAnim ? '-no-boot-anim' : '';
-  const qemuFlag = config.tcgMultiThread ? '-qemu -accel tcg,thread=multi' : '';
+  const qemuFlag = config.tcgMultiThread ? '-qemu -machine type=virt -accel tcg,thread=multi' : '-qemu -machine type=virt';
   return `name: Build PixelOS 17 Portable Android VM
 
 on:
@@ -449,7 +449,7 @@ jobs:
 
 export function generateStartBatch(config: PipelineConfig): string {
   const noAnimFlag = config.disableBootAnim ? '-no-boot-anim' : '';
-  const qemuFlag = config.tcgMultiThread ? '-qemu -accel tcg,thread=multi' : '';
+  const qemuFlag = config.tcgMultiThread ? '-qemu -machine type=virt -accel tcg,thread=multi' : '-qemu -machine type=virt';
   const postBootSpawn = config.autoInstallKsu
     ? `    start "" /b cmd /c ""%~f0" --post-boot"`
     : '';
@@ -535,6 +535,12 @@ if not exist "%ROM_DIR%\\.ntfs_compacted" (
     if exist "%ROM_DIR%\\system.img" compact /c "%ROM_DIR%\\system.img" >nul 2>&1
     if exist "%ROM_DIR%\\userdata.img" compact /c "%ROM_DIR%\\userdata.img" >nul 2>&1
     echo compacted>"%ROM_DIR%\\.ntfs_compacted"
+)
+
+:: Clean stale AVD running locks from previous crashed launches
+if exist "%LOCALAPPDATA%\\Temp\\avd\\running" (
+    tasklist /fi "imagename eq qemu-system-aarch64.exe" 2>nul | find /i "qemu-system-aarch64.exe" >nul
+    if errorlevel 1 del /f /q "%LOCALAPPDATA%\\Temp\\avd\\running\\*" >nul 2>&1
 )
 
 :: Ensure ADB daemon on port 5037 is alive before emulator launch

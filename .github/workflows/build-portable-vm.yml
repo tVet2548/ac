@@ -164,7 +164,7 @@ jobs:
             -e "s|__VM_MEMORY_MB__|$VM_MEMORY_MB|g" \
             -e "s|__GPU_BACKEND__|$GPU_BACKEND|g" \
             -e "s|__NO_ANIM_FLAGS__|-no-boot-anim|g" \
-            -e "s|__QEMU_TCG_FLAGS__|-qemu -accel tcg,thread=multi|g" \
+            -e "s|__QEMU_TCG_FLAGS__|-qemu -machine type=virt -accel tcg,thread=multi|g" \
             -e "s|__ANIM_SCALE__|0.25|g" \
             portable/Start_PixelOS17.bat > "$PORTABLE_DIR/Start_PixelOS17.bat"
           unix2dos "$PORTABLE_DIR/Start_PixelOS17.bat" 2>/dev/null || sed -i 's/$/\r/' "$PORTABLE_DIR/Start_PixelOS17.bat"

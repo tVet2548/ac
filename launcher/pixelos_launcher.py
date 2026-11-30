@@ -1070,6 +1070,20 @@ class PixelOSLauncherApp(ctk.CTk):
                         except Exception:
                             pass
 
+            if sys.platform == "win32" and not is_process_running_windows("qemu-system-aarch64.exe"):
+                avd_run_dirs = {Path(tempfile.gettempdir()) / "avd" / "running"}
+                local_appdata = os.environ.get("LOCALAPPDATA", "")
+                if local_appdata:
+                    avd_run_dirs.add(Path(local_appdata) / "Temp" / "avd" / "running")
+                for run_dir in avd_run_dirs:
+                    if run_dir.is_dir():
+                        for stale in run_dir.iterdir():
+                            try:
+                                if stale.is_file() or stale.is_symlink():
+                                    stale.unlink()
+                            except Exception:
+                                pass
+
             try:
                 self._run_adb(["start-server"], timeout=10, use_serial=False)
             except Exception:
@@ -1103,17 +1117,19 @@ class PixelOSLauncherApp(ctk.CTk):
                 "-show-kernel",
             ])
             if not self.cfg.get("show_qemu_window", False):
-                cmd.append("-qt-hide-window")
+                cmd.append("-no-window")
             if preset != "Native / Default":
                 cmd.extend(["-skin", f"{w}x{h}"])
-            cmd.extend(["-qemu", "-accel", "tcg,thread=multi"])
+            cmd.extend(["-qemu", "-machine", "type=virt", "-accel", "tcg,thread=multi"])
 
             self._log(
-                f"Khởi chạy trực tiếp qemu-system-aarch64.exe (API {api_level}, {self.cfg['cpu_cores']} nhân, {self.cfg['ram_mb']} MB, ramdisk={ramdisk_path.name})"
+                f"Khởi chạy trực tiếp qemu-system-aarch64.exe (API {api_level}, {self.cfg['cpu_cores']} nhân, {self.cfg['ram_mb']} MB, ramdisk={ramdisk_path.name}, machine=virt)"
             )
             boot_log_path = DATA_DIR / "last_emulator_boot.log"
             recent_lines: deque[str] = deque(maxlen=60)
             last_milestone = {"line": ""}
+            fatal_err = {"msg": ""}
+            fatal_event = threading.Event()
 
             self.emulator_proc = subprocess.Popen(
                 cmd,
@@ -1133,6 +1149,13 @@ class PixelOSLauncherApp(ctk.CTk):
                     "fatal", "panic", "error", "warning |", "linux version",
                     "first_stage", "init:", "adbd", "mounted", "androidboot", "zygote",
                 )
+                fatal_patterns = (
+                    "pci bus not available",
+                    "unsupported machine type",
+                    "invalid machine type",
+                    "panic:",
+                    "fatal |",
+                )
                 try:
                     with open(boot_log_path, "w", encoding="utf-8", errors="replace") as lf:
                         if proc.stdout is None:
@@ -1145,6 +1168,9 @@ class PixelOSLauncherApp(ctk.CTk):
                                 continue
                             recent_lines.append(line)
                             low = line.lower()
+                            if any(p in low for p in fatal_patterns) and not fatal_event.is_set():
+                                fatal_err["msg"] = line[:220]
+                                fatal_event.set()
                             if any(k in low for k in keywords):
                                 last_milestone["line"] = line[:140]
                                 if any(k in low for k in ("fatal", "panic", "error", "first_stage", "adbd")):
@@ -1159,6 +1185,10 @@ class PixelOSLauncherApp(ctk.CTk):
             for tick in range(360):
                 if self.stop_requested.is_set():
                     return
+                if fatal_event.is_set():
+                    time.sleep(0.3)
+                    tail = " | ".join(list(recent_lines)[-8:])
+                    raise RuntimeError(f"QEMU lỗi khởi động: {fatal_err['msg']} | {tail[-320:]}")
                 if self.emulator_proc.poll() is not None:
                     tail = " | ".join(list(recent_lines)[-8:])
                     raise RuntimeError(f"Emulator thoát sớm (code={self.emulator_proc.returncode}): {tail[-400:]}")
@@ -1228,6 +1258,9 @@ class PixelOSLauncherApp(ctk.CTk):
                 self._launch_scrcpy_worker()
 
         except Exception as exc:
+            if self.emulator_proc and self.emulator_proc.poll() is None:
+                kill_process_tree(self.emulator_proc.pid)
+                self.emulator_proc = None
             self._log(f"[LỖI VM] {exc}")
             self._set_state("error", "TRẠNG THÁI: LỖI KHỞI CHẠY", "#EF4444")
             self.ui_queue.put(("btn_state", ("Khởi Chạy VM", "#2563EB", "#1D4ED8")))

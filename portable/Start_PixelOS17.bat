@@ -76,6 +76,12 @@ if not exist "%ROM_DIR%\.ntfs_compacted" (
     echo compacted>"%ROM_DIR%\.ntfs_compacted"
 )
 
+:: Clean stale AVD running locks from previous crashed launches
+if exist "%LOCALAPPDATA%\Temp\avd\running" (
+    tasklist /fi "imagename eq qemu-system-aarch64.exe" 2>nul | find /i "qemu-system-aarch64.exe" >nul
+    if errorlevel 1 del /f /q "%LOCALAPPDATA%\Temp\avd\running\*" >nul 2>&1
+)
+
 :: Ensure ADB daemon on port 5037 is alive before emulator launch
 if exist "%ADB_EXE%" (
     echo [ADB] Starting ADB server on port 5037...

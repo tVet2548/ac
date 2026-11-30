@@ -145,7 +145,7 @@ export default function App() {
         inputs: `${config.vmCores} Cores · ${config.memoryMb} MB · -gpu ${config.gpuBackend}`,
         outputs: `Start_PixelOS17.bat + PixelOS_Launcher_Portable.zip + PixelOS17_Portable.7z.001+`,
         commands: [
-          'qemu-system-aarch64.exe -avd PixelOS17 -sysdir rom_data -encryption-key ... -gpu swiftshader_indirect -accel off',
+          'qemu-system-aarch64.exe -avd PixelOS17 -sysdir rom_data -encryption-key ... -gpu swiftshader_indirect -accel off -qemu -machine type=virt',
           `scrcpy.exe --video-codec=h264 --max-fps=60 --video-bit-rate=8M --render-driver=direct3d`,
           `7z a -t7z -mx=1 -mmt=on -v${config.splitVolumeMb}m PixelOS17_Portable.7z PixelOS17_Portable`,
         ],
