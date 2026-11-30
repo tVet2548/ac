@@ -804,6 +804,8 @@ def main() -> None:
         api_order = [35]
     elif args.gki_preference == "6.1-only":
         api_order = [34]
+    elif args.gki_preference == "auto-6.1-to-6.6":
+        api_order = [34, 35]
     else:
         api_order = [35, 34]
 

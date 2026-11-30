@@ -15,11 +15,12 @@ on:
         description: "GKI kernel selection policy for KernelSU LKM matching"
         required: true
         type: choice
-        default: "auto-6.6-to-6.1"
+        default: "auto-6.1-to-6.6"
         options:
+          - "auto-6.1-to-6.6"
           - "auto-6.6-to-6.1"
-          - "6.6-only"
           - "6.1-only"
+          - "6.6-only"
       vm_cores:
         description: "CPU cores allocated to QEMU/Emulator (i5-3475S = 4 physical cores)"
         required: true
@@ -44,7 +45,7 @@ env:
   PORTABLE_DIR_NAME: PixelOS17_Portable
   WORKDIR: /tmp/vm_build
   GSI_URL: ${{ inputs.gsi_url || 'https://sourceforge.net/projects/oneos-mirror/files/images/OneOS_PixelOS17_POCOF7.img.gz/download' }}
-  GKI_PREFERENCE: ${{ inputs.gki_preference || 'auto-6.6-to-6.1' }}
+  GKI_PREFERENCE: ${{ inputs.gki_preference || 'auto-6.1-to-6.6' }}
   VM_CORES: ${{ inputs.vm_cores || '4' }}
   VM_MEMORY_MB: ${{ inputs.vm_memory_mb || '3072' }}
   GPU_BACKEND: ${{ inputs.gpu_backend || 'swiftshader_indirect' }}
@@ -164,7 +165,7 @@ jobs:
             -e "s|__VM_MEMORY_MB__|$VM_MEMORY_MB|g" \
             -e "s|__GPU_BACKEND__|$GPU_BACKEND|g" \
             -e "s|__NO_ANIM_FLAGS__|-no-boot-anim|g" \
-            -e "s|__QEMU_TCG_FLAGS__|-qemu -machine type=virt -accel tcg,thread=multi|g" \
+            -e "s|__QEMU_TCG_FLAGS__|-qemu -machine type=virt -accel tcg,thread=multi -no-reboot|g" \
             -e "s|__ANIM_SCALE__|0.25|g" \
             portable/Start_PixelOS17.bat > "$PORTABLE_DIR/Start_PixelOS17.bat"
           unix2dos "$PORTABLE_DIR/Start_PixelOS17.bat" 2>/dev/null || sed -i 's/$/\r/' "$PORTABLE_DIR/Start_PixelOS17.bat"

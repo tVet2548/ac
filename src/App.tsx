@@ -145,7 +145,7 @@ export default function App() {
         inputs: `${config.vmCores} Cores · ${config.memoryMb} MB · -gpu ${config.gpuBackend}`,
         outputs: `Start_PixelOS17.bat + PixelOS_Launcher_Portable.zip + PixelOS17_Portable.7z.001+`,
         commands: [
-          'qemu-system-aarch64.exe -avd PixelOS17 -sysdir rom_data -encryption-key ... -gpu swiftshader_indirect -accel off -qemu -machine type=virt',
+          'qemu-system-aarch64.exe -avd PixelOS17 -sysdir rom_data -encryption-key ... -gpu swiftshader_indirect -accel off -qemu -machine type=virt -no-reboot',
           `scrcpy.exe --video-codec=h264 --max-fps=60 --video-bit-rate=8M --render-driver=direct3d`,
           `7z a -t7z -mx=1 -mmt=on -v${config.splitVolumeMb}m PixelOS17_Portable.7z PixelOS17_Portable`,
         ],
@@ -350,9 +350,10 @@ export default function App() {
                 }
                 className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-600"
               >
+                <option value="auto-6.1-to-6.6">Auto: Android 14 (6.1) -&gt; 15 (6.6) (Recommended)</option>
                 <option value="auto-6.6-to-6.1">Auto: Android 15 (6.6) -&gt; 14 (6.1)</option>
-                <option value="6.6-only">Android 15 GKI 6.6 only</option>
                 <option value="6.1-only">Android 14 GKI 6.1 only</option>
+                <option value="6.6-only">Android 15 GKI 6.6 only</option>
               </select>
             </div>
 

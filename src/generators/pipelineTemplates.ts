@@ -9,7 +9,7 @@ import patchKernelSuSh from '../../scripts/patch_kernelsu_ramdisk.sh?raw';
 import resolveSdkPy from '../../scripts/resolve_sdk.py?raw';
 import verifyBundleSh from '../../scripts/verify_portable_bundle.sh?raw';
 
-export type GkiPreference = 'auto-6.6-to-6.1' | '6.6-only' | '6.1-only';
+export type GkiPreference = 'auto-6.1-to-6.6' | 'auto-6.6-to-6.1' | '6.1-only' | '6.6-only';
 export type GpuBackend = 'angle_indirect' | 'swiftshader_indirect' | 'host';
 
 export interface PipelineConfig {
@@ -28,7 +28,7 @@ export interface PipelineConfig {
 
 export const DEFAULT_PIPELINE_CONFIG: PipelineConfig = {
   gsiUrl: 'https://sourceforge.net/projects/oneos-mirror/files/images/OneOS_PixelOS17_POCOF7.img.gz/download',
-  gkiPreference: 'auto-6.6-to-6.1',
+  gkiPreference: 'auto-6.1-to-6.6',
   vmCores: 4,
   memoryMb: 3072,
   gpuBackend: 'swiftshader_indirect',
@@ -138,7 +138,7 @@ export const ASSERTION_MATRIX: AssertionRule[] = [
     stage: 'Stage 3: KernelSU',
     target: 'rom_data/kernel-ranchu KMI vs tiann/KernelSU',
     check: 'Regex Linux version X.Y.Z-androidNN-M -> match *_kernelsu.ko (AOSP + google_apis fallback)',
-    threshold: '100% exact KMI match (GKI 6.6 -> fallback 6.1)',
+    threshold: '100% exact KMI match (GKI 6.1 -> fallback 6.6)',
     onFailure: 'exit 1 if no AOSP/Google APIs ARM64 kernel matches official KSU release',
   },
   {
@@ -161,7 +161,7 @@ export const ASSERTION_MATRIX: AssertionRule[] = [
     id: 'portable-paths',
     stage: 'Stage 4: Portable VM',
     target: 'Direct qemu-system-aarch64.exe Launch & Self-Contained AVD',
-    check: 'Bypass emulator.exe API>=28 check; pass -no-window and -qemu -machine type=virt (gpex-pcihost + Ranchu DT); set Qt/lib64 env & -accel off',
+    check: 'Bypass emulator.exe API>=28 check; pass -no-window, -qemu -machine type=virt -no-reboot, bootanim toggle (OFF default), and panic Call trace capture',
     threshold: 'All required ROM bundle files, Qt/lib64 DLLs & PE32+ binaries verified',
     onFailure: 'verify_portable_bundle.sh exits 1',
   },
@@ -185,7 +185,9 @@ export const ASSERTION_MATRIX: AssertionRule[] = [
 
 export function generateWorkflowYaml(config: PipelineConfig): string {
   const noAnimFlag = config.disableBootAnim ? '-no-boot-anim' : '';
-  const qemuFlag = config.tcgMultiThread ? '-qemu -machine type=virt -accel tcg,thread=multi' : '-qemu -machine type=virt';
+  const qemuFlag = config.tcgMultiThread
+    ? '-qemu -machine type=virt -accel tcg,thread=multi -no-reboot'
+    : '-qemu -machine type=virt -no-reboot';
   return `name: Build PixelOS 17 Portable Android VM
 
 on:
@@ -205,9 +207,10 @@ on:
         type: choice
         default: "${config.gkiPreference}"
         options:
+          - "auto-6.1-to-6.6"
           - "auto-6.6-to-6.1"
-          - "6.6-only"
           - "6.1-only"
+          - "6.6-only"
       vm_cores:
         description: "CPU cores allocated to QEMU/Emulator (i5-3475S = 4 physical cores)"
         required: true
@@ -449,7 +452,9 @@ jobs:
 
 export function generateStartBatch(config: PipelineConfig): string {
   const noAnimFlag = config.disableBootAnim ? '-no-boot-anim' : '';
-  const qemuFlag = config.tcgMultiThread ? '-qemu -machine type=virt -accel tcg,thread=multi' : '-qemu -machine type=virt';
+  const qemuFlag = config.tcgMultiThread
+    ? '-qemu -machine type=virt -accel tcg,thread=multi -no-reboot'
+    : '-qemu -machine type=virt -no-reboot';
   const postBootSpawn = config.autoInstallKsu
     ? `    start "" /b cmd /c ""%~f0" --post-boot"`
     : '';
