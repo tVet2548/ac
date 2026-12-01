@@ -581,7 +581,7 @@ set "QT_PLUGIN_PATH=%QT_PLUGINS_DIR%"
 set "QT_LOGGING_RULES=default.warning=false"
 set "QT_OPENGL=software"
 set "QMLSCENE_DEVICE=softwarecontext"
-set "PATH=%SWIFT_DIR%;%QT_LIB_DIR%;%LIB64_DIR%;%QEMU_DIR%;%PATH%"
+set "PATH=%SWIFT_DIR%;%QT_LIB_DIR%;%LIB64_DIR%;%QEMU_DIR%;%EMU_DIR%;%PATH%"
 
 if exist "%QEMU_DIR%" (
     if exist "%SWIFT_DIR%\\libEGL.dll" copy /Y "%SWIFT_DIR%\\libEGL.dll" "%QEMU_DIR%\\libEGL.dll" >nul 2>&1

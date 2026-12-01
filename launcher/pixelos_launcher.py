@@ -1137,7 +1137,7 @@ class PixelOSLauncherApp(ctk.CTk):
             env["QT_OPENGL"] = "software"
             env["QMLSCENE_DEVICE"] = "softwarecontext"
 
-            dll_search_dirs = [str(d) for d in (swift_dir, qt_lib_dir, lib64_dir, qemu_dir) if d.is_dir()]
+            dll_search_dirs = [str(d) for d in (swift_dir, qt_lib_dir, lib64_dir, qemu_dir, EMULATOR_DIR) if d.is_dir()]
             if dll_search_dirs:
                 env["PATH"] = os.pathsep.join(dll_search_dirs) + os.pathsep + env.get("PATH", "")
 

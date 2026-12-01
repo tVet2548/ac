@@ -195,8 +195,12 @@ if [ ! -s "$QEMU_DIR/libEGL.dll" ] || [ ! -s "$QEMU_DIR/libGLESv2.dll" ]; then
   echo "ASSERTION FAILED: SwiftShader libEGL.dll / libGLESv2.dll missing in $QEMU_DIR"
   exit 1
 fi
-if [ ! -s "$PORTABLE_DIR/emulator/lib64/libOpenglRender.dll" ]; then
-  echo "ASSERTION FAILED: Missing QEMU runtime dependency: $PORTABLE_DIR/emulator/lib64/libOpenglRender.dll"
+if [ -s "$PORTABLE_DIR/emulator/lib64/libgfxstream_backend.dll" ]; then
+  echo "Verified gfxstream render backend DLL (Emulator v37+)."
+elif [ -s "$PORTABLE_DIR/emulator/lib64/libOpenglRender.dll" ]; then
+  echo "Verified OpenglRender backend DLL (Emulator v32.x)."
+else
+  echo "ASSERTION FAILED: Missing QEMU render backend DLL (libgfxstream_backend.dll or libOpenglRender.dll) under $PORTABLE_DIR/emulator/lib64/"
   exit 1
 fi
 if [ -s "$PORTABLE_DIR/emulator/lib64/qt/lib/Qt6CoreAndroidEmu.dll" ] && [ -s "$PORTABLE_DIR/emulator/lib64/qt/plugins/platforms/qwindowsAndroidEmu.dll" ]; then
