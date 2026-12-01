@@ -170,17 +170,17 @@ export const ASSERTION_MATRIX: AssertionRule[] = [
   {
     id: 'sdk-avb-bypass',
     stage: 'Stage 4: Portable VM',
-    target: 'API-Matched SDK, AVD Slot Parity & AVB Bypass',
-    check: 'Copy encryptionkey.img & 64M cache.img into avd/PixelOS17.avd/, enable disk.cachePartition=yes, omit VerifiedBootParams.textproto',
-    threshold: 'androidboot.boot_devices=a003600.virtio_mmio + disabled AVB0 (flags=3)',
+    target: 'CI Precompiled SEPolicy, AVD Slot Parity & AVB Bypass',
+    check: 'Precompile GSI+vendor CILs with host secilc + sync .sha256 stamps, copy encryptionkey.img & 64M cache.img into AVD, omit VerifiedBootParams.textproto',
+    threshold: 'Valid precompiled_sepolicy (0xf97cff8c) + matching .sha256 + androidboot.boot_devices=a003600.virtio_mmio',
     onFailure: 'verify_portable_bundle.sh exits 1',
   },
   {
     id: 'portable-paths',
     stage: 'Stage 4: Portable VM',
-    target: 'Direct QEMU ARM64 Launch & Live EL0/Init Diagnostics',
-    check: 'Launch headless/windowed qemu-system-aarch64 with -cpu max, -machine type=virt, -show-kernel -verbose, -selinux permissive, and panic capture',
-    threshold: 'All required ROM bundle files, Qt5/Qt6 DLLs & PE32+ binaries verified',
+    target: 'Direct QEMU ARM64 Launch (WiFi + VirtioSnd + Live Diagnostics)',
+    check: 'Launch qemu-system-aarch64 with -cpu max, -machine type=virt, VirtioWifi + VirtioSndCard, -dns-server 8.8.8.8,1.1.1.1, and Scrcpy audio toggle',
+    threshold: 'All required ROM bundle files, Qt5/Qt6 DLLs, relocated ADB scripts & PE32+ binaries verified',
     onFailure: 'verify_portable_bundle.sh exits 1',
   },
   {
@@ -357,6 +357,7 @@ jobs:
             e2fsprogs \\
             erofs-utils \\
             android-sdk-libsparse-utils \\
+            secilc \\
             python3 \\
             python3-lxml \\
             xxd
@@ -508,14 +509,14 @@ export function generateStartBatch(config: PipelineConfig): string {
     '-show-kernel',
     ...(config.verboseKmsg ? ['-verbose'] : []),
     ...(config.selinuxPermissive ? ['-selinux', 'permissive'] : []),
-    '-no-audio',
+    ...(config.machineType === 'ranchu' ? ['-no-audio'] : []),
     '-no-window',
     ...(noAnimFlag ? [noAnimFlag] : []),
   ].join(' ');
   const featureFlags =
     config.machineType === 'ranchu'
       ? '-WindowsHypervisorPlatform,-Vulkan,-VirtioSndCard,-VirtconsoleLogcat,-VirtioWifi,-VirtioVsockPipe,-VirtioInput,-VirtioGpuNativeSync,-VirtioMouse,-VirtioTablet,-VirtioDualModeMouse'
-      : '-WindowsHypervisorPlatform,-Vulkan,-VirtioSndCard,-VirtioWifi,-VirtioVsockPipe,-VirtioInput';
+      : '-WindowsHypervisorPlatform,-Vulkan,-VirtioVsockPipe,-VirtioInput';
   const postBootSpawn = config.autoInstallKsu
     ? `    start "" /b cmd /c ""%~f0" --post-boot"`
     : '';
@@ -647,6 +648,7 @@ if exist "%ANDROID_AVD_HOME%\\PixelOS17.avd\\cache.img" set "CACHE_ARG=-cache "%
   -gpu ${config.gpuBackend} ^
   -accel off ^
   -feature ${featureFlags} ^
+  -dns-server 8.8.8.8,1.1.1.1 ^
   -no-snapshot -no-snapshot-save -no-snapshot-load ^
   ${extraEmuFlags} ^
   ${qemuFlag}
@@ -721,7 +723,7 @@ export function getAllGeneratedFiles(config: PipelineConfig): GeneratedFileItem[
       language: 'python',
       executable: false,
       stage: 'Desktop GUI · CustomTkinter + windnd',
-      description: 'Zero-install Windows launcher with Win32 Job Object guard, -cpu max, verbose kmsg, SELinux permissive, Ranchu/Virt profiles, Scrcpy, APK/XAPK installer, GSF ID, and +10GB resize2fs.',
+      description: 'Zero-install Windows launcher with Win32 Job Object guard, VirtioWifi + VirtioSndCard, live Scrcpy audio toggle, -cpu max, verbose kmsg, SELinux permissive, APK/XAPK installer, GSF ID, and +10GB resize2fs.',
       content: pixelosLauncherPy,
     },
     {
@@ -741,7 +743,7 @@ export function getAllGeneratedFiles(config: PipelineConfig): GeneratedFileItem[
       language: 'batch',
       executable: false,
       stage: 'Stage 4 · Self-Healing Startup Script',
-      description: 'Runs adb start-server, NTFS compact /c, sets Qt5/Qt6 & lib64 env, and launches qemu-system-aarch64(-headless).exe directly with -cpu max & verbose kmsg.',
+      description: 'Runs adb start-server, NTFS compact /c, sets Qt5/Qt6 & lib64 env, and launches qemu-system-aarch64(-headless).exe with VirtioWifi, VirtioSndCard, DNS 8.8.8.8, -cpu max & verbose kmsg.',
       content: generateStartBatch(config),
     },
     {
@@ -760,8 +762,8 @@ export function getAllGeneratedFiles(config: PipelineConfig): GeneratedFileItem[
       label: 'resolve_sdk.py',
       language: 'python',
       executable: true,
-      stage: 'Stage 1 & 3 · Emulator v37/v32 + Super/Vendor + KMI',
-      description: 'Resolves Emulator v37.3.10/v32.1.15, patches vendor/ramdisk fstab & ADB setup, assembles GPT+AVB0+super system.img, builds API-37/36/35/34 SDK skeleton, and matches ARM64 KernelSU LKM.',
+      stage: 'Stage 1 & 3 · Emulator + SEPolicy Precompiler + KMI',
+      description: 'Resolves Emulator v37/v32, relocates API 37 ADB scripts, precompiles GSI+vendor SELinux policy with host secilc + synced hashes, builds GPT+AVB0+super system.img, and matches ARM64 KernelSU LKM.',
       content: resolveSdkPy,
     },
     {

@@ -139,6 +139,7 @@ jobs:
             e2fsprogs \
             erofs-utils \
             android-sdk-libsparse-utils \
+            secilc \
             python3 \
             python3-lxml \
             xxd

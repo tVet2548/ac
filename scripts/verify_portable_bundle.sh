@@ -148,6 +148,53 @@ ven_parts = read_gpt(ven_img)
 assert "vendor" in ven_parts, f"vendor.img GPT missing vendor: {ven_parts}"
 print(f"Verified vendor.img GPT partitions: {list(ven_parts.keys())}")
 
+import tempfile
+v_first, v_last = ven_parts["vendor"]
+with tempfile.NamedTemporaryFile(suffix=".img", delete=False) as tf:
+    tmp_vendor = tf.name
+try:
+    with open(ven_img, "rb") as src, open(tmp_vendor, "wb") as dst:
+        src.seek(v_first * 512)
+        rem = (v_last - v_first + 1) * 512
+        while rem > 0:
+            chunk = src.read(min(rem, 4 * 1024 * 1024))
+            if not chunk:
+                break
+            dst.write(chunk)
+            rem -= len(chunk)
+
+    se_bin = subprocess.run(
+        ["debugfs", "-R", "cat etc/selinux/precompiled_sepolicy", tmp_vendor],
+        capture_output=True,
+        check=True,
+    ).stdout
+    assert len(se_bin) > 1024 and se_bin[:4] == b"\x8c\x7c\xff\xf9", (
+        f"vendor precompiled_sepolicy invalid (len={len(se_bin)}, magic={se_bin[:4].hex()})"
+    )
+
+    se_sha = subprocess.run(
+        ["debugfs", "-R", "cat etc/selinux/precompiled_sepolicy.plat_sepolicy_and_mapping.sha256", tmp_vendor],
+        capture_output=True,
+        check=True,
+    ).stdout
+    assert len(se_sha.strip()) >= 32, "vendor precompiled_sepolicy.plat_sepolicy_and_mapping.sha256 missing/empty"
+
+    init_rc = subprocess.run(
+        ["debugfs", "-R", "cat etc/init/hw/init.ranchu.rc", tmp_vendor],
+        capture_output=True,
+        check=True,
+    ).stdout.decode("utf-8", errors="replace")
+    for unpatched in (
+        "/system_ext/bin/init.ranchu.adb.setup.sh",
+        "/system_ext/bin/init.adb-setup.ranchu.sh",
+        "/system_ext/bin/init.adb-start.ranchu.sh",
+    ):
+        assert unpatched not in init_rc, f"init.ranchu.rc still references {unpatched}"
+    print("Verified vendor precompiled_sepolicy (0xf97cff8c), sha256 stamp, and relocated ADB scripts.")
+finally:
+    if os.path.exists(tmp_vendor):
+        os.remove(tmp_vendor)
+
 def inspect_ramdisk(rd_path):
     raw = open(rd_path, "rb").read()
     if raw[:4] in (b"\x02\x21\x4c\x18", b"\x04\x22\x4d\x18"):

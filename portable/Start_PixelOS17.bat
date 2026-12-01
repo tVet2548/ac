@@ -119,9 +119,10 @@ if exist "%ANDROID_AVD_HOME%\PixelOS17.avd\cache.img" set "CACHE_ARG=-cache "%AN
   -memory __VM_MEMORY_MB__ ^
   -gpu __GPU_BACKEND__ ^
   -accel off ^
-  -feature -WindowsHypervisorPlatform,-Vulkan,-VirtioSndCard,-VirtioWifi,-VirtioVsockPipe,-VirtioInput ^
+  -feature -WindowsHypervisorPlatform,-Vulkan,-VirtioVsockPipe,-VirtioInput ^
+  -dns-server 8.8.8.8,1.1.1.1 ^
   -no-snapshot -no-snapshot-save -no-snapshot-load ^
-  -show-kernel -verbose -selinux permissive -no-audio -no-window ^
+  -show-kernel -verbose -selinux permissive -no-window ^
   __NO_ANIM_FLAGS__ ^
   __QEMU_TCG_FLAGS__
 

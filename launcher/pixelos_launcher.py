@@ -83,7 +83,8 @@ DEFAULT_CONFIG: dict = {
     "ui_boost": True,
     "watchdog_enabled": True,
     "auto_scrcpy": True,
-    "scrcpy_no_audio": False,
+    "scrcpy_no_audio": True,
+    "dns_server": "8.8.8.8,1.1.1.1",
     "show_boot_anim": False,
     "show_qemu_window": False,
     "cpu_max": True,
@@ -511,9 +512,9 @@ class PixelOSLauncherApp(ctk.CTk):
 
         ctk.CTkSwitch(
             mod_frame,
-            text="Tắt âm thanh Scrcpy (--no-audio) để giảm tải CPU",
+            text="Tắt âm thanh Scrcpy (--no-audio, tránh vọng tiếng QEMU)",
             variable=self.no_audio_var,
-            command=self._sync_ui_to_config,
+            command=self._on_scrcpy_audio_switch,
         ).grid(row=5, column=0, padx=14, pady=3, sticky="w")
 
         ctk.CTkSwitch(
@@ -558,9 +559,9 @@ class PixelOSLauncherApp(ctk.CTk):
         self.qemu_profile_menu = ctk.CTkOptionMenu(
             qemu_row,
             values=[
-                "Virt Tối Giản (Khuyên dùng - Tắt PCI Audio/WiFi)",
-                "Virt Chuẩn (Audio/WiFi PCI)",
-                "Ranchu Không PCI (-no-audio)",
+                "Virt Tối Giản (Khuyên dùng - WiFi + Âm thanh)",
+                "Virt Chuẩn (Đủ PCI Audio/WiFi/Vsock)",
+                "Ranchu Không PCI (Legacy -no-audio)",
             ],
             command=self._on_qemu_profile_change,
         )
@@ -571,14 +572,24 @@ class PixelOSLauncherApp(ctk.CTk):
         action_bar.grid(row=1, column=0, columnspan=2, padx=6, pady=4, sticky="ew")
 
         self.btn_reopen_scrcpy = ctk.CTkButton(
-            action_bar, text="Mở lại Scrcpy", width=130, command=self._launch_scrcpy_async
+            action_bar, text="Mở lại Scrcpy", width=115, command=self._launch_scrcpy_async
         )
         self.btn_reopen_scrcpy.pack(side="left", padx=(12, 6), pady=10)
+
+        self.btn_scrcpy_audio = ctk.CTkButton(
+            action_bar,
+            text="Âm thanh Scrcpy: TẮT",
+            width=160,
+            fg_color="#475569",
+            hover_color="#334155",
+            command=self._toggle_scrcpy_audio_async,
+        )
+        self.btn_scrcpy_audio.pack(side="left", padx=6, pady=10)
 
         self.btn_screenshot = ctk.CTkButton(
             action_bar,
             text="Chụp Ảnh Màn Hình",
-            width=145,
+            width=140,
             fg_color="#0EA5E9",
             hover_color="#0284C7",
             command=self._take_screenshot_async,
@@ -588,7 +599,7 @@ class PixelOSLauncherApp(ctk.CTk):
         self.btn_record = ctk.CTkButton(
             action_bar,
             text="Quay Video (MP4)",
-            width=140,
+            width=135,
             fg_color="#475569",
             hover_color="#334155",
             command=self._toggle_recording_async,
@@ -597,7 +608,7 @@ class PixelOSLauncherApp(ctk.CTk):
 
         ctk.CTkLabel(
             action_bar,
-            text="ARM64 TCG · -gpu swiftshader_indirect · -accel off · TCG multi",
+            text="ARM64 TCG · WiFi + VirtioSnd · -gpu swiftshader_indirect",
             font=ctk.CTkFont(family="Consolas", size=11),
             text_color="#94A3B8",
         ).pack(side="right", padx=14)
@@ -814,7 +825,7 @@ class PixelOSLauncherApp(ctk.CTk):
         self.ui_boost_var.set(bool(self.cfg.get("ui_boost", True)))
         self.watchdog_var.set(bool(self.cfg.get("watchdog_enabled", True)))
         self.auto_scrcpy_var.set(bool(self.cfg.get("auto_scrcpy", True)))
-        self.no_audio_var.set(bool(self.cfg.get("scrcpy_no_audio", False)))
+        self.no_audio_var.set(bool(self.cfg.get("scrcpy_no_audio", True)))
         self.show_boot_anim_var.set(bool(self.cfg.get("show_boot_anim", False)))
         self.show_qemu_var.set(bool(self.cfg.get("show_qemu_window", False)))
         self.cpu_max_var.set(bool(self.cfg.get("cpu_max", True)))
@@ -823,12 +834,13 @@ class PixelOSLauncherApp(ctk.CTk):
 
         qemu_profile = self.cfg.get("qemu_profile", "virt_minimal")
         if qemu_profile == "ranchu_no_audio":
-            profile_label = "Ranchu Không PCI (-no-audio)"
+            profile_label = "Ranchu Không PCI (Legacy -no-audio)"
         elif qemu_profile == "virt_standard":
-            profile_label = "Virt Chuẩn (Audio/WiFi PCI)"
+            profile_label = "Virt Chuẩn (Đủ PCI Audio/WiFi/Vsock)"
         else:
-            profile_label = "Virt Tối Giản (Khuyên dùng - Tắt PCI Audio/WiFi)"
+            profile_label = "Virt Tối Giản (Khuyên dùng - WiFi + Âm thanh)"
         self.qemu_profile_menu.set(profile_label)
+        self._update_scrcpy_audio_btn()
 
     def _populate_res_entries(self, w: int, h: int, dpi: int) -> None:
         for entry, val in ((self.width_entry, w), (self.height_entry, h), (self.dpi_entry, dpi)):
@@ -1224,9 +1236,10 @@ class PixelOSLauncherApp(ctk.CTk):
                 no_audio_flag = False
             else:
                 machine_type = "virt"
-                feature_flags = "-WindowsHypervisorPlatform,-Vulkan,-VirtioSndCard,-VirtioWifi,-VirtioVsockPipe,-VirtioInput"
-                no_audio_flag = True
+                feature_flags = "-WindowsHypervisorPlatform,-Vulkan,-VirtioVsockPipe,-VirtioInput"
+                no_audio_flag = False
 
+            dns_server = str(self.cfg.get("dns_server", "8.8.8.8,1.1.1.1")).strip() or "8.8.8.8,1.1.1.1"
             cmd = [
                 str(qemu_bin),
                 "-avd", "PixelOS17",
@@ -1249,6 +1262,7 @@ class PixelOSLauncherApp(ctk.CTk):
                 "-gpu", "swiftshader_indirect",
                 "-accel", "off",
                 "-feature", feature_flags,
+                "-dns-server", dns_server,
                 "-no-snapshot",
                 "-no-snapshot-save",
                 "-no-snapshot-load",
@@ -1301,16 +1315,17 @@ class PixelOSLauncherApp(ctk.CTk):
                     "fatal", "panic", "error", "warning |", "linux version",
                     "first_stage", "first stage", "second stage", "init:",
                     "kernel command line", "freeing unused", "ueventd",
-                    "selinux", "apexd", "bootanim", "adbd", "mounted",
+                    "selinux", "secilc", "apexd", "bootanim", "adbd", "mounted",
                     "androidboot", "bootconfig", "zygote", "el0_da", "el0_undef",
-                    "failed to read vbmeta", "realpath failed",
+                    "failed to read vbmeta", "realpath failed", "unable to open selinux policy",
                 )
                 verbose_stream_markers = (
                     "init:", "first stage", "first_stage", "second stage",
                     "kernel command line", "freeing unused", "ueventd",
-                    "selinux", "apexd", "bootanim", "adbd", "zygote",
+                    "selinux", "secilc", "apexd", "bootanim", "adbd", "zygote",
                     "androidboot", "bootconfig", "failed to read vbmeta",
-                    "realpath failed", "el0_da", "el0_undef", "attempted to kill init",
+                    "realpath failed", "unable to open selinux policy",
+                    "el0_da", "el0_undef", "attempted to kill init",
                 )
                 fatal_patterns = (
                     "pci bus not available",
@@ -1395,7 +1410,12 @@ class PixelOSLauncherApp(ctk.CTk):
                     tail = " | ".join(list(recent_lines)[-20:])
                     tail_low = (fatal_err["msg"] + " " + tail).lower()
                     hint = ""
-                    if "vbmeta" in tail_low or "/dev/block/by-name/super" in tail_low:
+                    if "secilc" in tail_low or "unable to open selinux policy" in tail_low:
+                        hint = (
+                            " | Gợi ý: /system/bin/secilc trên GSI lỗi SIGSEGV khi tự compile SEPolicy. "
+                            "Hãy rebuild bản portable mới nhất (CI đã precompile sẵn precompiled_sepolicy + đồng bộ .sha256)."
+                        )
+                    elif "vbmeta" in tail_low or "/dev/block/by-name/super" in tail_low:
                         hint = (
                             " | Gợi ý: init không thấy phân vùng vbmeta/super do lệch slot virtio_mmio "
                             "(androidboot.boot_devices). Kiểm tra avd/PixelOS17.avd/encryptionkey.img "
@@ -1527,6 +1547,53 @@ class PixelOSLauncherApp(ctk.CTk):
         except Exception as exc:
             self._log(f"[STORAGE] Lỗi mở rộng phân vùng /data: {exc}")
 
+    def _update_scrcpy_audio_btn(self) -> None:
+        if not hasattr(self, "btn_scrcpy_audio"):
+            return
+        muted = bool(self.cfg.get("scrcpy_no_audio", True))
+        if muted:
+            self.btn_scrcpy_audio.configure(
+                text="Âm thanh Scrcpy: TẮT",
+                fg_color="#475569",
+                hover_color="#334155",
+            )
+        else:
+            self.btn_scrcpy_audio.configure(
+                text="Âm thanh Scrcpy: BẬT",
+                fg_color="#059669",
+                hover_color="#047857",
+            )
+
+    def _on_scrcpy_audio_switch(self) -> None:
+        self._sync_ui_to_config()
+        self._update_scrcpy_audio_btn()
+        state_lbl = "TẮT (--no-audio)" if self.cfg.get("scrcpy_no_audio", True) else "BẬT"
+        self._log(f"[SCRCPY] Đã chuyển âm thanh Scrcpy sang: {state_lbl}.")
+        if self.scrcpy_proc and self.scrcpy_proc.poll() is None and self.vm_state == "ready":
+            threading.Thread(target=self._restart_scrcpy_worker, daemon=True).start()
+
+    def _toggle_scrcpy_audio_async(self) -> None:
+        new_no_audio = not bool(self.cfg.get("scrcpy_no_audio", True))
+        self.cfg["scrcpy_no_audio"] = new_no_audio
+        self.no_audio_var.set(new_no_audio)
+        save_config(self.cfg)
+        self._update_scrcpy_audio_btn()
+        state_lbl = "TẮT (--no-audio)" if new_no_audio else "BẬT (truyền qua Scrcpy)"
+        self._log(f"[SCRCPY] Âm thanh Scrcpy -> {state_lbl}.")
+        if self.scrcpy_proc and self.scrcpy_proc.poll() is None and self.vm_state == "ready":
+            threading.Thread(target=self._restart_scrcpy_worker, daemon=True).start()
+
+    def _restart_scrcpy_worker(self) -> None:
+        proc = self.scrcpy_proc
+        if proc and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=3)
+            except Exception:
+                kill_process_tree(proc.pid)
+        self.scrcpy_proc = None
+        self._launch_scrcpy_worker()
+
     def _launch_scrcpy_async(self) -> None:
         threading.Thread(target=self._launch_scrcpy_worker, daemon=True).start()
 
@@ -1549,7 +1616,8 @@ class PixelOSLauncherApp(ctk.CTk):
             "--render-driver=direct3d",
             "--window-title=PixelOS 17 Portable (DX11)",
         ]
-        if self.cfg.get("scrcpy_no_audio", False):
+        no_audio = bool(self.cfg.get("scrcpy_no_audio", True))
+        if no_audio:
             cmd.append("--no-audio")
 
         try:
@@ -1562,8 +1630,9 @@ class PixelOSLauncherApp(ctk.CTk):
                 stderr=subprocess.DEVNULL,
             )
             self.job_guard.assign(self.scrcpy_proc)
-            self.ui_queue.put(("scrcpy_status", ("Scrcpy: Đang kết nối (Direct3D H.264)", "#22C55E")))
-            self._log("Đã mở Scrcpy tối ưu cho Intel HD 2500 (--render-driver=direct3d --video-codec=h264).")
+            audio_tag = "Audio: OFF" if no_audio else "Audio: ON"
+            self.ui_queue.put(("scrcpy_status", (f"Scrcpy: Đang kết nối (DX11 · {audio_tag})", "#22C55E")))
+            self._log(f"Đã mở Scrcpy tối ưu cho Intel HD 2500 (--render-driver=direct3d --video-codec=h264, {audio_tag}).")
         except Exception as exc:
             self._log(f"[SCRCPY] Lỗi khởi chạy: {exc}")
 

@@ -126,33 +126,33 @@ export default function App() {
       },
       {
         id: 3,
-        title: '03. Super/GPT Assembly & KernelSU LKM',
+        title: '03. SEPolicy Precompile & KernelSU LKM',
         summary:
-          'Patches vendor/ramdisk fstab.ranchu & ADB setup, builds GPT+AVB0(flags=3)+super system.img, extracts ARM64 Linux KMI (6.12/6.6/6.1), and patches ramdisk_ksu.img + KernelSU.apk.',
+          'Patches vendor/ramdisk fstab.ranchu & API 37 ADB scripts, precompiles GSI+vendor SELinux binary with host secilc + synced .sha256 stamps, builds GPT+AVB0(flags=3)+super system.img, and patches ramdisk_ksu.img.',
         inputs: `GKI Policy: ${config.gkiPreference}`,
-        outputs: 'rom_data/system.img (GPT+super) · ramdisk_stock.img · ramdisk_ksu.img',
+        outputs: 'rom_data/system.img (GPT+super) · precompiled_sepolicy · ramdisk_ksu.img',
         commands: [
-          'Patch vendor/ramdisk fstab.ranchu (strip product/system_ext) & relocate init.ranchu.adb.setup.sh',
-          'python3 scripts/lpmake_gpt.py build-super-gpt -> GPT+AVB0(disabled)+super system.img',
+          'secilc -m -M true -G -N -c 33 -f /dev/null -o precompiled_sepolicy ... + sync .sha256',
+          'Patch vendor/ramdisk fstab.ranchu & relocate init.adb-setup/start.ranchu.sh',
           'ksud boot-patch -b ramdisk_stock.img -m kernelsu.ko --kmi "$KMI" --ramdisk --out-name ramdisk_ksu.img',
         ],
         criticalGuard:
-          'Excludes x86_64/riscv64 modules; preserves both Stock & Rooted ramdisks with clean fstab.ranchu and virtio_blk.ko.',
+          'Skips broken guest /system/bin/secilc EL0 execution cleanly; preserves both Stock & Rooted ramdisks with virtio_blk.ko.',
       },
       {
         id: 4,
-        title: '04. Dynamic SDK, Direct QEMU & Fast 7z',
+        title: '04. Dynamic SDK, WiFi/Audio QEMU & 7z',
         summary:
-          `Writes API-matched SDK skeleton without VerifiedBootParams.textproto, launches qemu-system-aarch64(-headless).exe with -machine type=${config.machineType}${config.cpuMax ? ' -cpu max' : ''}, verbose kmsg/init logging, and -mx=1 split 7z.`,
+          `Writes API-matched SDK skeleton without VerifiedBootParams.textproto, launches qemu-system-aarch64(-headless).exe with -machine type=${config.machineType}${config.cpuMax ? ' -cpu max' : ''}, VirtioWifi + VirtioSndCard + DNS 8.8.8.8, and -mx=1 split 7z.`,
         inputs: `${config.vmCores} Cores · ${config.memoryMb} MB · ${config.machineType} · -gpu ${config.gpuBackend}`,
         outputs: `Start_PixelOS17.bat + PixelOS_Launcher_Portable.zip + PixelOS17_Portable.7z.001+`,
         commands: [
-          `qemu-system-aarch64-headless.exe -avd PixelOS17 -sysdir rom_data -gpu ${config.gpuBackend} -accel off -show-kernel${config.verboseKmsg ? ' -verbose' : ''}${config.selinuxPermissive ? ' -selinux permissive' : ''} -qemu -machine type=${config.machineType}${config.cpuMax ? ' -cpu max' : ''} -no-reboot`,
-          `scrcpy.exe --video-codec=h264 --max-fps=60 --video-bit-rate=8M --render-driver=direct3d`,
+          `qemu-system-aarch64-headless.exe -avd PixelOS17 -sysdir rom_data -gpu ${config.gpuBackend} -accel off -dns-server 8.8.8.8,1.1.1.1 -show-kernel${config.verboseKmsg ? ' -verbose' : ''}${config.selinuxPermissive ? ' -selinux permissive' : ''} -qemu -machine type=${config.machineType}${config.cpuMax ? ' -cpu max' : ''} -no-reboot`,
+          `scrcpy.exe --video-codec=h264 --max-fps=60 --video-bit-rate=8M --render-driver=direct3d --no-audio`,
           `7z a -t7z -mx=1 -mmt=on -v${config.splitVolumeMb}m PixelOS17_Portable.7z PixelOS17_Portable`,
         ],
         criticalGuard:
-          'Auto-triggers on push to main/master; verifies PE32+ binaries, Qt5/Qt6 DLLs, GPT+AVB0+super, absent AVB textproto, and every .7z.* part < 1.9 GB.',
+          'Auto-triggers on push to main/master; verifies PE32+ binaries, Qt5/Qt6 DLLs, precompiled_sepolicy (0xf97cff8c), relocated ADB scripts, and .7z.* < 1.9 GB.',
       },
     ],
     [config],
@@ -391,7 +391,7 @@ export default function App() {
                   }
                   className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs font-mono text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-600"
                 >
-                  <option value="virt">virt (Minimal PCI - Rec.)</option>
+                  <option value="virt">virt (WiFi + Audio - Rec.)</option>
                   <option value="ranchu">ranchu (Non-PCI)</option>
                 </select>
               </div>

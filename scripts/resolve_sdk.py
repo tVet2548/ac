@@ -574,38 +574,142 @@ def _debugfs_write_file(
             os.remove(tmp_host)
 
 
-def extract_adb_setup_script(system_ext_img: str | None) -> bytes:
-    fallback = b"#!/system/bin/sh\nsetprop sys.usb.config adb\n"
-    if not system_ext_img or not os.path.isfile(system_ext_img):
-        return fallback
+def _expand_ext4_image(ext4_path: str, extra_mb: int = 24) -> None:
+    """Safely grows an ext4 image so debugfs writes (e.g. precompiled_sepolicy) never run out of blocks."""
+    subprocess.run(["e2fsck", "-fy", ext4_path], capture_output=True, text=True, check=False)
+    cur_size = os.path.getsize(ext4_path)
+    new_size = ((cur_size + extra_mb * 1024 * 1024 + 4095) // 4096) * 4096
+    with open(ext4_path, "r+b") as f:
+        f.truncate(new_size)
+    res = subprocess.run(["resize2fs", ext4_path], capture_output=True, text=True, check=False)
+    if res.returncode != 0:
+        raise RuntimeError(f"resize2fs failed on {ext4_path}: {res.stdout} {res.stderr}")
+    print(f"Expanded {os.path.basename(ext4_path)} by +{extra_mb}MB -> {new_size} bytes via resize2fs.")
 
-    with open(system_ext_img, "rb") as f:
+
+def _debugfs_rm_if_exists(ext4_path: str, inner_path: str) -> None:
+    subprocess.run(
+        ["debugfs", "-w", ext4_path],
+        input=f"rm {inner_path}\n",
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+
+def _extract_fs_subdir(img_path: str, inner_dir: str, dest_dir: Path) -> bool:
+    """Extracts a directory tree from an ext4 or erofs partition image without root/mount."""
+    if not os.path.isfile(img_path):
+        return False
+    with open(img_path, "rb") as f:
         hdr = f.read(2048)
 
     if len(hdr) >= 1082 and hdr[1080:1082] == b"\x53\xef":
-        data = _debugfs_cat(system_ext_img, "bin/init.ranchu.adb.setup.sh")
-        if data.startswith(b"#!"):
-            print(f"Extracted bin/init.ranchu.adb.setup.sh from ext4 system_ext ({len(data)} bytes).")
-            return data
-    elif len(hdr) >= 1028 and hdr[1024:1028] == b"\xe2\xe1\xf5\xe0" and shutil.which("extract.erofs"):
-        with tempfile.TemporaryDirectory() as tmpd:
-            subprocess.run(
-                ["extract.erofs", "-i", system_ext_img, "-o", tmpd, "-x", "bin/init.ranchu.adb.setup.sh"],
+        dump_pairs: list[tuple[str, Path]] = []
+
+        def _walk_ext4(cur_inner: str, cur_out: Path) -> None:
+            proc = subprocess.run(
+                ["debugfs", "-R", f"ls -p {cur_inner}", img_path],
                 capture_output=True,
+                text=True,
                 check=False,
             )
-            candidate = Path(tmpd) / "bin" / "init.ranchu.adb.setup.sh"
-            if candidate.is_file():
-                data = candidate.read_bytes()
-                print(f"Extracted bin/init.ranchu.adb.setup.sh from erofs system_ext ({len(data)} bytes).")
-                return data
-    return fallback
+            if proc.returncode != 0 or not proc.stdout.strip():
+                return
+            for raw_line in proc.stdout.splitlines():
+                line = raw_line.strip()
+                if not line.startswith("/"):
+                    continue
+                parts = line.split("/")
+                if len(parts) < 7:
+                    continue
+                mode, name = parts[2], parts[5]
+                if not name or name in (".", ".."):
+                    continue
+                child_inner = f"{cur_inner}/{name}" if cur_inner else name
+                child_out = cur_out / name
+                if mode.startswith("04"):
+                    _walk_ext4(child_inner, child_out)
+                elif mode.startswith("10"):
+                    child_out.parent.mkdir(parents=True, exist_ok=True)
+                    dump_pairs.append((child_inner, child_out))
+
+        _walk_ext4(inner_dir.strip("/"), dest_dir)
+        if not dump_pairs:
+            return False
+
+        for i in range(0, len(dump_pairs), 128):
+            chunk = dump_pairs[i : i + 128]
+            cmds = "\n".join(f'dump "{src}" "{dst}"' for src, dst in chunk) + "\n"
+            subprocess.run(["debugfs", img_path], input=cmds, text=True, capture_output=True, check=False)
+        return any(dst.is_file() for _, dst in dump_pairs)
+
+    if len(hdr) >= 1028 and hdr[1024:1028] == b"\xe2\xe1\xf5\xe0":
+        with tempfile.TemporaryDirectory() as tmpd:
+            extracted_root = Path(tmpd)
+            clean_sub = inner_dir.strip("/")
+            ok_extract = False
+            if shutil.which("fsck.erofs"):
+                help_out = subprocess.run(
+                    ["fsck.erofs", "--help"], capture_output=True, text=True, check=False
+                )
+                help_text = (help_out.stdout or "") + (help_out.stderr or "")
+                cmd = ["fsck.erofs", f"--extract={extracted_root}"]
+                if "--path" in help_text:
+                    cmd.append(f"--path={clean_sub}")
+                cmd.append(img_path)
+                subprocess.run(cmd, capture_output=True, check=False)
+                if (extracted_root / clean_sub).is_dir():
+                    ok_extract = True
+                elif "--path" in help_text:
+                    subprocess.run(
+                        ["fsck.erofs", f"--extract={extracted_root}", img_path],
+                        capture_output=True,
+                        check=False,
+                    )
+                    ok_extract = (extracted_root / clean_sub).is_dir()
+            elif shutil.which("extract.erofs"):
+                subprocess.run(
+                    ["extract.erofs", "-i", img_path, "-o", str(extracted_root), "-x", clean_sub],
+                    capture_output=True,
+                    check=False,
+                )
+                ok_extract = (extracted_root / clean_sub).is_dir()
+
+            cand = extracted_root / clean_sub
+            if ok_extract and cand.is_dir():
+                shutil.copytree(cand, dest_dir, dirs_exist_ok=True)
+                return any(dest_dir.rglob("*"))
+    return False
+
+
+def extract_adb_scripts(system_ext_img: str | None) -> dict[str, bytes]:
+    fallbacks = {
+        "init.ranchu.adb.setup.sh": b"#!/system/bin/sh\nsetprop sys.usb.config adb\n",
+        "init.adb-setup.ranchu.sh": b"#!/system/bin/sh\nsetprop sys.usb.config adb\n",
+        "init.adb-start.ranchu.sh": b"#!/system/bin/sh\nstart adbd\n",
+    }
+    scripts = dict(fallbacks)
+    if not system_ext_img or not os.path.isfile(system_ext_img):
+        return scripts
+
+    with tempfile.TemporaryDirectory() as tmpd:
+        bin_dir = Path(tmpd) / "bin"
+        if _extract_fs_subdir(system_ext_img, "bin", bin_dir):
+            for name in list(fallbacks.keys()):
+                cand = bin_dir / name
+                if cand.is_file() and cand.stat().st_size > 0:
+                    data = cand.read_bytes()
+                    if data.startswith(b"#!"):
+                        scripts[name] = data
+                        print(f"Extracted bin/{name} from system_ext ({len(data)} bytes).")
+    return scripts
 
 
 def patch_vendor_ext4(
     vendor_part_path: str,
     keep_system_dlkm: bool,
-    adb_setup_script: bytes,
+    adb_scripts: dict[str, bytes],
 ) -> bytes:
     """
     Patches vendor partition ext4 in-place via debugfs and returns filtered fstab.ranchu bytes.
@@ -616,6 +720,8 @@ def patch_vendor_ext4(
     if magic != b"\x53\xef":
         raise RuntimeError(f"Expected ext4 vendor partition, got magic {magic.hex()}")
 
+    _expand_ext4_image(vendor_part_path, extra_mb=24)
+
     orig_fstab = _debugfs_cat(vendor_part_path, "etc/fstab.ranchu").decode("utf-8", errors="replace")
     if not orig_fstab.strip():
         raise RuntimeError("vendor etc/fstab.ranchu was empty or unreadable")
@@ -624,28 +730,28 @@ def patch_vendor_ext4(
     fstab_ctx = _debugfs_get_selinux(vendor_part_path, "etc/fstab.ranchu", "u:object_r:vendor_configs_file:s0")
     _debugfs_write_file(vendor_part_path, "etc/fstab.ranchu", filtered_fstab_bytes, "0100644", 0, 0, fstab_ctx)
 
-    # Relocate /system_ext/bin/init.ranchu.adb.setup.sh -> /vendor/bin/init.ranchu.adb.setup.sh
-    _debugfs_write_file(
-        vendor_part_path,
-        "bin/init.ranchu.adb.setup.sh",
-        adb_setup_script,
-        "0100755",
-        0,
-        2000,
-        "u:object_r:goldfish_system_setup_exec:s0",
-    )
+    # Relocate /system_ext/bin/init*.ranchu*.sh -> /vendor/bin/init*.ranchu*.sh (API 34-37)
+    for script_name, script_bytes in adb_scripts.items():
+        _debugfs_write_file(
+            vendor_part_path,
+            f"bin/{script_name}",
+            script_bytes,
+            "0100755",
+            0,
+            2000,
+            "u:object_r:goldfish_system_setup_exec:s0",
+        )
 
     rc_ctx = _debugfs_get_selinux(vendor_part_path, "etc/init/hw/init.ranchu.rc", "u:object_r:vendor_configs_file:s0")
     rc_text = _debugfs_cat(vendor_part_path, "etc/init/hw/init.ranchu.rc").decode("utf-8", errors="replace")
-    if "/system_ext/bin/init.ranchu.adb.setup.sh" in rc_text:
-        rc_text = rc_text.replace(
-            "/system_ext/bin/init.ranchu.adb.setup.sh",
-            "/vendor/bin/init.ranchu.adb.setup.sh",
-        )
+    rc_updated = rc_text
+    for script_name in adb_scripts:
+        rc_updated = rc_updated.replace(f"/system_ext/bin/{script_name}", f"/vendor/bin/{script_name}")
+    if rc_updated != rc_text:
         _debugfs_write_file(
             vendor_part_path,
             "etc/init/hw/init.ranchu.rc",
-            rc_text.encode("utf-8"),
+            rc_updated.encode("utf-8"),
             "0100644",
             0,
             0,
@@ -656,8 +762,13 @@ def patch_vendor_ext4(
         vendor_part_path, "etc/selinux/vendor_file_contexts", "u:object_r:vendor_configs_file:s0"
     )
     fc_text = _debugfs_cat(vendor_part_path, "etc/selinux/vendor_file_contexts").decode("utf-8", errors="replace")
-    if "/vendor/bin/init\\.ranchu\\.adb\\.setup\\.sh" not in fc_text:
-        fc_text = fc_text.rstrip("\n") + "\n/vendor/bin/init\\.ranchu\\.adb\\.setup\\.sh\tu:object_r:goldfish_system_setup_exec:s0\n"
+    fc_changed = False
+    for script_name in adb_scripts:
+        escaped_path = "/vendor/bin/" + script_name.replace(".", "\\.")
+        if escaped_path not in fc_text:
+            fc_text = fc_text.rstrip("\n") + f"\n{escaped_path}\tu:object_r:goldfish_system_setup_exec:s0\n"
+            fc_changed = True
+    if fc_changed:
         _debugfs_write_file(
             vendor_part_path,
             "etc/selinux/vendor_file_contexts",
@@ -692,6 +803,210 @@ def patch_vendor_ext4(
         raise RuntimeError(f"e2fsck failed on patched vendor partition (rc={fsck.returncode}): {fsck.stdout} {fsck.stderr}")
     print(f"Patched vendor partition cleanly (e2fsck rc={fsck.returncode}).")
     return filtered_fstab_bytes
+
+
+def compile_and_sync_sepolicy(gsi_system_path: str, vendor_part_path: str, workdir: str) -> None:
+    """
+    Precompiles GSI + Ranchu vendor SEPolicy into vendor/etc/selinux/precompiled_sepolicy
+    using host secilc and syncs .sha256 stamp files so Android second-stage init never
+    invokes /system/bin/secilc at boot (preventing custom-ROM secilc EL0 SIGSEGV).
+    """
+    secilc_bin = shutil.which("secilc")
+    if not secilc_bin:
+        raise RuntimeError("Missing host 'secilc' binary (required to precompile SELinux policy in CI).")
+
+    se_work = Path(workdir) / "sepolicy_precompile"
+    if se_work.exists():
+        shutil.rmtree(se_work)
+    vendor_se = se_work / "vendor"
+    sys_se = se_work / "system"
+    sys_ext_se = se_work / "system_ext"
+    prod_se = se_work / "product"
+    for d in (vendor_se, sys_se, sys_ext_se, prod_se):
+        d.mkdir(parents=True, exist_ok=True)
+
+    if not _extract_fs_subdir(vendor_part_path, "etc/selinux", vendor_se):
+        raise RuntimeError("Failed to extract etc/selinux from vendor partition.")
+
+    sys_ok = False
+    for cand in ("system/etc/selinux", "etc/selinux"):
+        if _extract_fs_subdir(gsi_system_path, cand, sys_se):
+            sys_ok = True
+            break
+    if not sys_ok:
+        raise RuntimeError("Failed to extract plat_sepolicy CIL files from GSI system image.")
+
+    for cand in ("system/system_ext/etc/selinux", "system_ext/etc/selinux"):
+        if _extract_fs_subdir(gsi_system_path, cand, sys_ext_se):
+            break
+    for cand in ("system/product/etc/selinux", "product/etc/selinux"):
+        if _extract_fs_subdir(gsi_system_path, cand, prod_se):
+            break
+
+    plat_vers_file = vendor_se / "plat_sepolicy_vers.txt"
+    if not plat_vers_file.is_file():
+        raise RuntimeError("vendor etc/selinux/plat_sepolicy_vers.txt not found")
+    plat_vers = plat_vers_file.read_text(encoding="utf-8", errors="replace").strip()
+
+    genfs_vers_file = vendor_se / "genfs_labels_version.txt"
+    genfs_vers = (
+        genfs_vers_file.read_text(encoding="utf-8", errors="replace").strip()
+        if genfs_vers_file.is_file()
+        else plat_vers
+    )
+
+    policy_vers = 33
+    orig_precompiled = vendor_se / "precompiled_sepolicy"
+    if orig_precompiled.is_file():
+        hdr = orig_precompiled.read_bytes()[:20]
+        if len(hdr) >= 16 and hdr[:4] == b"\x8c\x7c\xff\xf9":
+            parsed_ver = struct.unpack_from("<I", hdr, 12)[0]
+            if 15 <= parsed_ver <= 45:
+                policy_vers = parsed_ver
+
+    plat_cil = sys_se / "plat_sepolicy.cil"
+    if not plat_cil.is_file():
+        raise RuntimeError(f"GSI missing plat_sepolicy.cil in {sys_se}")
+
+    genfs_cil = sys_se / f"plat_sepolicy_genfs_{genfs_vers}.cil"
+    if not genfs_cil.is_file():
+        alt_genfs = sys_se / f"plat_sepolicy_genfs_{plat_vers}.cil"
+        genfs_cil = alt_genfs if alt_genfs.is_file() else None  # type: ignore[assignment]
+
+    def _collect_mapping(base: Path) -> list[Path]:
+        res: list[Path] = []
+        m = base / "mapping" / f"{plat_vers}.cil"
+        c = base / "mapping" / f"{plat_vers}.compat.cil"
+        if m.is_file():
+            res.append(m)
+        if c.is_file():
+            res.append(c)
+        return res
+
+    plat_maps = _collect_mapping(sys_se)
+    sys_ext_cil = sys_ext_se / "system_ext_sepolicy.cil"
+    sys_ext_maps = _collect_mapping(sys_ext_se)
+    prod_cil = prod_se / "product_sepolicy.cil"
+    prod_maps = _collect_mapping(prod_se)
+
+    vendor_cils = [
+        p
+        for p in (
+            vendor_se / "plat_pub_versioned.cil",
+            vendor_se / "vendor_sepolicy.cil",
+            vendor_se / "odm_sepolicy.cil",
+        )
+        if p.is_file()
+    ]
+
+    core_cils = [p for p in [plat_cil, genfs_cil, *plat_maps] if p is not None and p.is_file()]
+    sys_ext_part = [p for p in [sys_ext_cil if sys_ext_cil.is_file() else None, *sys_ext_maps] if p is not None]
+    prod_part = [p for p in [prod_cil if prod_cil.is_file() else None, *prod_maps] if p is not None]
+
+    tiers: list[tuple[str, list[Path]]] = [
+        ("full (plat+system_ext+product+vendor)", core_cils + sys_ext_part + prod_part + vendor_cils),
+        ("system+system_ext+vendor", core_cils + sys_ext_part + vendor_cils),
+        ("core (plat+vendor)", core_cils + vendor_cils),
+    ]
+
+    out_policy = se_work / "compiled_sepolicy"
+    compiled_tier = None
+    last_err = ""
+    ver_candidates = [policy_vers] + [v for v in (33, 32, 30) if v != policy_vers]
+
+    seen_lists: set[tuple[str, ...]] = set()
+    for tier_name, cil_list in tiers:
+        key = tuple(str(p) for p in cil_list)
+        if key in seen_lists or not cil_list:
+            continue
+        seen_lists.add(key)
+        for pver in ver_candidates:
+            if out_policy.exists():
+                out_policy.unlink()
+            cmd = [
+                secilc_bin,
+                "-m",
+                "-M",
+                "true",
+                "-G",
+                "-N",
+                "-c",
+                str(pver),
+                "-f",
+                "/dev/null",
+                "-o",
+                str(out_policy),
+                *[str(p) for p in cil_list],
+            ]
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            if proc.returncode == 0 and out_policy.is_file():
+                blob = out_policy.read_bytes()
+                if len(blob) > 1024 and blob[:4] == b"\x8c\x7c\xff\xf9":
+                    compiled_tier = f"{tier_name}, policyvers={pver}, plat_vers={plat_vers}, size={len(blob)}"
+                    break
+            last_err = f"[{tier_name} c={pver}] rc={proc.returncode}: {(proc.stderr or proc.stdout).strip()[:400]}"
+            if "Invalid policy version" not in (proc.stderr or ""):
+                break
+        if compiled_tier:
+            break
+
+    if not compiled_tier:
+        raise RuntimeError(f"secilc precompilation failed across all tiers. Last error: {last_err}")
+
+    print(f"Precompiled SELinux binary cleanly: {compiled_tier}")
+
+    se_ctx = _debugfs_get_selinux(
+        vendor_part_path, "etc/selinux/precompiled_sepolicy", "u:object_r:vendor_configs_file:s0"
+    )
+    _debugfs_write_file(
+        vendor_part_path,
+        "etc/selinux/precompiled_sepolicy",
+        out_policy.read_bytes(),
+        "0100644",
+        0,
+        0,
+        se_ctx,
+    )
+
+    plat_sha = sys_se / "plat_sepolicy_and_mapping.sha256"
+    if not plat_sha.is_file():
+        raise RuntimeError(f"GSI missing plat_sepolicy_and_mapping.sha256 in {sys_se}")
+
+    sha_mappings = [
+        ("etc/selinux/precompiled_sepolicy.plat_sepolicy_and_mapping.sha256", plat_sha, True),
+        (
+            "etc/selinux/precompiled_sepolicy.system_ext_sepolicy_and_mapping.sha256",
+            sys_ext_se / "system_ext_sepolicy_and_mapping.sha256",
+            False,
+        ),
+        (
+            "etc/selinux/precompiled_sepolicy.product_sepolicy_and_mapping.sha256",
+            prod_se / "product_sepolicy_and_mapping.sha256",
+            False,
+        ),
+    ]
+    for vendor_inner, gsi_sha_file, required in sha_mappings:
+        if gsi_sha_file.is_file():
+            ctx = _debugfs_get_selinux(vendor_part_path, vendor_inner, "u:object_r:vendor_configs_file:s0")
+            _debugfs_write_file(
+                vendor_part_path,
+                vendor_inner,
+                gsi_sha_file.read_bytes(),
+                "0100644",
+                0,
+                0,
+                ctx,
+            )
+            print(f"Synced SEPolicy hash stamp: {vendor_inner}")
+        elif not required:
+            _debugfs_rm_if_exists(vendor_part_path, vendor_inner)
+
+    fsck = subprocess.run(["e2fsck", "-fy", vendor_part_path], capture_output=True, text=True, check=False)
+    if fsck.returncode >= 4:
+        raise RuntimeError(f"e2fsck failed after SEPolicy sync (rc={fsck.returncode}): {fsck.stdout} {fsck.stderr}")
+
+    shutil.rmtree(se_work, ignore_errors=True)
+
 
 
 def write_sdk_skeleton(portable_dir: str, rom_data_out: str, api_level: int) -> None:
@@ -909,7 +1224,7 @@ def main() -> None:
         super_parts = lpmake_gpt.extract_super_partitions(aosp_system, ["system_dlkm", "system_ext"], extract_tmp)
         os.remove(aosp_system)
 
-    adb_setup_script = extract_adb_setup_script(super_parts.get("system_ext"))
+    adb_scripts = extract_adb_scripts(super_parts.get("system_ext"))
     if "system_ext" in super_parts and os.path.isfile(super_parts["system_ext"]):
         os.remove(super_parts["system_ext"])
 
@@ -927,8 +1242,14 @@ def main() -> None:
     filtered_fstab = patch_vendor_ext4(
         vendor_part_path,
         keep_system_dlkm=has_system_dlkm,
-        adb_setup_script=adb_setup_script,
+        adb_scripts=adb_scripts,
     )
+
+    gsi_system = os.path.join(rom_data_out, "gsi_system.raw")
+    if not os.path.isfile(gsi_system):
+        raise RuntimeError(f"Missing raw GSI partition at {gsi_system} (run inspect_gsi.sh first)")
+
+    compile_and_sync_sepolicy(gsi_system, vendor_part_path, extract_tmp)
     lpmake_gpt.wrap_single_gpt("vendor", vendor_part_path, os.path.join(rom_data_out, "vendor.img"))
 
     ramdisk_img = os.path.join(rom_data_out, "ramdisk.img")
@@ -936,10 +1257,6 @@ def main() -> None:
         raise RuntimeError(f"Missing ramdisk.img at {ramdisk_img}")
     patch_ramdisk_fstab(ramdisk_img, filtered_fstab)
     shutil.copy2(ramdisk_img, os.path.join(rom_data_out, "ramdisk_stock.img"))
-
-    gsi_system = os.path.join(rom_data_out, "gsi_system.raw")
-    if not os.path.isfile(gsi_system):
-        raise RuntimeError(f"Missing raw GSI partition at {gsi_system} (run inspect_gsi.sh first)")
 
     dyn_parts: list[tuple[str, str]] = [
         ("system", gsi_system),
