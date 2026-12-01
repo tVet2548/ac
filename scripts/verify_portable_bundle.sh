@@ -195,15 +195,18 @@ if [ ! -s "$QEMU_DIR/libEGL.dll" ] || [ ! -s "$QEMU_DIR/libGLESv2.dll" ]; then
   echo "ASSERTION FAILED: SwiftShader libEGL.dll / libGLESv2.dll missing in $QEMU_DIR"
   exit 1
 fi
-for rt_dll in \
-  "$PORTABLE_DIR/emulator/lib64/libOpenglRender.dll" \
-  "$PORTABLE_DIR/emulator/lib64/qt/lib/Qt5CoreAndroidEmu.dll" \
-  "$PORTABLE_DIR/emulator/lib64/qt/plugins/platforms/qwindows.dll"; do
-  if [ ! -s "$rt_dll" ]; then
-    echo "ASSERTION FAILED: Missing QEMU runtime dependency: $rt_dll"
-    exit 1
-  fi
-done
+if [ ! -s "$PORTABLE_DIR/emulator/lib64/libOpenglRender.dll" ]; then
+  echo "ASSERTION FAILED: Missing QEMU runtime dependency: $PORTABLE_DIR/emulator/lib64/libOpenglRender.dll"
+  exit 1
+fi
+if [ -s "$PORTABLE_DIR/emulator/lib64/qt/lib/Qt6CoreAndroidEmu.dll" ] && [ -s "$PORTABLE_DIR/emulator/lib64/qt/plugins/platforms/qwindowsAndroidEmu.dll" ]; then
+  echo "Verified Qt6 (Emulator v37+) runtime DLLs."
+elif [ -s "$PORTABLE_DIR/emulator/lib64/qt/lib/Qt5CoreAndroidEmu.dll" ] && [ -s "$PORTABLE_DIR/emulator/lib64/qt/plugins/platforms/qwindows.dll" ]; then
+  echo "Verified Qt5 (Emulator v32.x) runtime DLLs."
+else
+  echo "ASSERTION FAILED: Missing Qt5/Qt6 runtime DLLs under $PORTABLE_DIR/emulator/lib64/qt/"
+  exit 1
+fi
 echo "Verified SwiftShader & Qt/lib64 runtime DLLs for direct QEMU launch: $QEMU_DIR"
 
 for exe in \

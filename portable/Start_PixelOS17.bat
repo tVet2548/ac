@@ -10,7 +10,8 @@ set "ANDROID_SDK_HOME=%VM_ROOT%\data"
 set "ANDROID_AVD_HOME=%VM_ROOT%\avd"
 set "ANDROID_EMULATOR_HOME=%VM_ROOT%\data\.android"
 set "EMU_DIR=%VM_ROOT%\emulator"
-set "QEMU_EXE=%EMU_DIR%\qemu\windows-x86_64\qemu-system-aarch64.exe"
+set "QEMU_EXE=%EMU_DIR%\qemu\windows-x86_64\qemu-system-aarch64-headless.exe"
+if not exist "%QEMU_EXE%" set "QEMU_EXE=%EMU_DIR%\qemu\windows-x86_64\qemu-system-aarch64.exe"
 set "ADB_EXE=%EMU_DIR%\platform-tools\adb.exe"
 set "KSU_APK=%VM_ROOT%\tools\apk\KernelSU.apk"
 set "ROM_DIR=%VM_ROOT%\rom_data"
@@ -20,8 +21,8 @@ if "%~1"=="--post-boot" goto :post_boot
 if not exist "%ANDROID_SDK_HOME%\.android" mkdir "%ANDROID_SDK_HOME%\.android"
 if not exist "%ANDROID_AVD_HOME%\PixelOS17.avd" mkdir "%ANDROID_AVD_HOME%\PixelOS17.avd"
 
-:: Detect guest API level dynamically from rom_data\build.prop (fallback 35)
-set "API_LEVEL=35"
+:: Detect guest API level dynamically from rom_data\build.prop (fallback 37)
+set "API_LEVEL=37"
 if exist "%ROM_DIR%\build.prop" (
     for /f "tokens=2 delims==" %%A in ('findstr /b "ro.build.version.sdk=" "%ROM_DIR%\build.prop" 2^>nul') do set "API_LEVEL=%%A"
 )
@@ -35,18 +36,18 @@ if exist "%ROM_DIR%\build.prop" (
 ) > "%ANDROID_AVD_HOME%\PixelOS17.ini"
 
 if not exist "%QEMU_EXE%" (
-    echo [ERROR] Missing qemu-system-aarch64.exe at "%QEMU_EXE%"
+    echo [ERROR] Missing qemu-system-aarch64 executable at "%QEMU_EXE%"
     pause
     exit /b 1
 )
 
 echo ============================================================================
-echo   PixelOS 17 Portable Android VM (QEMU ARM64 v32.1.15 + SwiftShader + KSU)
+echo   PixelOS 17 Portable Android VM (QEMU ARM64 + SwiftShader + KernelSU)
 echo   Hardware Profile: __VM_CORES__ Cores / __VM_MEMORY_MB__ MB RAM / GPU: __GPU_BACKEND__ / API %API_LEVEL%
 echo ============================================================================
 echo.
 
-:: Replicate emulator.exe library/Qt env setup and launch qemu-system-aarch64.exe directly
+:: Replicate emulator.exe library/Qt env setup and launch qemu-system-aarch64 directly
 :: (bypasses emulator.exe wrapper's hardcoded ARM64 apiLevel>=28 check)
 set "QEMU_DIR=%EMU_DIR%\qemu\windows-x86_64"
 set "LIB64_DIR=%EMU_DIR%\lib64"
@@ -66,6 +67,7 @@ set "PATH=%SWIFT_DIR%;%QT_LIB_DIR%;%LIB64_DIR%;%QEMU_DIR%;%PATH%"
 if exist "%QEMU_DIR%" (
     if exist "%SWIFT_DIR%\libEGL.dll" copy /Y "%SWIFT_DIR%\libEGL.dll" "%QEMU_DIR%\libEGL.dll" >nul 2>&1
     if exist "%SWIFT_DIR%\libGLESv2.dll" copy /Y "%SWIFT_DIR%\libGLESv2.dll" "%QEMU_DIR%\libGLESv2.dll" >nul 2>&1
+    if exist "%SWIFT_DIR%\libGLES_CM.dll" copy /Y "%SWIFT_DIR%\libGLES_CM.dll" "%QEMU_DIR%\libGLES_CM.dll" >nul 2>&1
 )
 
 :: One-time NTFS transparent compression to save ~4GB disk space on Windows
@@ -78,7 +80,7 @@ if not exist "%ROM_DIR%\.ntfs_compacted" (
 
 :: Clean stale AVD running locks from previous crashed launches
 if exist "%LOCALAPPDATA%\Temp\avd\running" (
-    tasklist /fi "imagename eq qemu-system-aarch64.exe" 2>nul | find /i "qemu-system-aarch64.exe" >nul
+    tasklist /fi "imagename eq qemu-system-aarch64*" 2>nul | find /i "qemu-system-aarch64" >nul
     if errorlevel 1 del /f /q "%LOCALAPPDATA%\Temp\avd\running\*" >nul 2>&1
 )
 
@@ -108,6 +110,7 @@ if exist "%ROM_DIR%\encryptionkey.img" set ENC_ARG=-encryption-key "%ROM_DIR%\en
   -accel off ^
   -feature -WindowsHypervisorPlatform,-Vulkan ^
   -no-snapshot -no-snapshot-save -no-snapshot-load ^
+  -show-kernel -verbose -selinux permissive -no-audio -no-window ^
   __NO_ANIM_FLAGS__ ^
   __QEMU_TCG_FLAGS__
 

@@ -15,12 +15,23 @@ on:
         description: "GKI kernel selection policy for KernelSU LKM matching"
         required: true
         type: choice
-        default: "auto-6.1-to-6.6"
+        default: "auto-6.12-to-6.6-to-6.1"
         options:
-          - "auto-6.1-to-6.6"
+          - "auto-6.12-to-6.6-to-6.1"
+          - "6.12-only"
           - "auto-6.6-to-6.1"
-          - "6.1-only"
+          - "auto-6.1-to-6.6"
           - "6.6-only"
+          - "6.1-only"
+      emulator_track:
+        description: "Android Emulator binary track (v37.3.10 recommended for Android 16/17 GKI 6.12)"
+        required: true
+        type: choice
+        default: "auto-37-to-32"
+        options:
+          - "auto-37-to-32"
+          - "v37.3.10"
+          - "v32.1.15"
       vm_cores:
         description: "CPU cores allocated to QEMU/Emulator (i5-3475S = 4 physical cores)"
         required: true
@@ -45,7 +56,8 @@ env:
   PORTABLE_DIR_NAME: PixelOS17_Portable
   WORKDIR: /tmp/vm_build
   GSI_URL: ${{ inputs.gsi_url || 'https://sourceforge.net/projects/oneos-mirror/files/images/OneOS_PixelOS17_POCOF7.img.gz/download' }}
-  GKI_PREFERENCE: ${{ inputs.gki_preference || 'auto-6.1-to-6.6' }}
+  GKI_PREFERENCE: ${{ inputs.gki_preference || 'auto-6.12-to-6.6-to-6.1' }}
+  EMULATOR_TRACK: ${{ inputs.emulator_track || 'auto-37-to-32' }}
   VM_CORES: ${{ inputs.vm_cores || '4' }}
   VM_MEMORY_MB: ${{ inputs.vm_memory_mb || '3072' }}
   GPU_BACKEND: ${{ inputs.gpu_backend || 'swiftshader_indirect' }}
@@ -84,19 +96,25 @@ jobs:
           mkdir -p "$WORKDIR" "$WORKDIR/sdk" "$WORKDIR/gsi" "$WORKDIR/ksu" "$WORKDIR/$PORTABLE_DIR_NAME"
           chmod +x scripts/*.sh scripts/*.py
 
-      - name: Verify pinned Emulator v32.1.15 download URL (HTTP 200)
+      - name: Verify Android Emulator download URL (HTTP 200)
         run: |
           set -euo pipefail
-          URL="https://dl.google.com/android/repository/emulator-windows_x64-10696886.zip"
-          STATUS=$(curl -sIL -o /dev/null -w "%{http_code}" "$URL")
-          echo "HTTP status for Emulator v32.1.15 ($URL) -> $STATUS"
-          if [ "$STATUS" != "200" ]; then
-            echo "WARNING: Primary v32.1.15 returned HTTP $STATUS, checking fallback v31.3.15..."
-            FB_URL="https://dl.google.com/android/repository/emulator-windows_x64-9322596.zip"
-            FB_STATUS=$(curl -sIL -o /dev/null -w "%{http_code}" "$FB_URL")
-            echo "HTTP status for Emulator v31.3.15 ($FB_URL) -> $FB_STATUS"
-            if [ "$FB_STATUS" != "200" ]; then
-              echo "ERROR: Both Emulator v32.1.15 and v31.3.15 URLs failed HTTP 200 check!"
+          URL37="https://dl.google.com/android/repository/emulator-windows_x64-16970787.zip"
+          URL32="https://dl.google.com/android/repository/emulator-windows_x64-10696886.zip"
+          if [ "$EMULATOR_TRACK" = "v32.1.15" ]; then
+            STATUS=$(curl -sIL -o /dev/null -w "%{http_code}" "$URL32")
+            echo "HTTP status for Emulator v32.1.15 ($URL32) -> $STATUS"
+            [ "$STATUS" = "200" ]
+          elif [ "$EMULATOR_TRACK" = "v37.3.10" ]; then
+            STATUS=$(curl -sIL -o /dev/null -w "%{http_code}" "$URL37")
+            echo "HTTP status for Emulator v37.3.10 ($URL37) -> $STATUS"
+            [ "$STATUS" = "200" ]
+          else
+            STATUS37=$(curl -sIL -o /dev/null -w "%{http_code}" "$URL37")
+            STATUS32=$(curl -sIL -o /dev/null -w "%{http_code}" "$URL32")
+            echo "HTTP status: v37.3.10 -> $STATUS37 | v32.1.15 -> $STATUS32"
+            if [ "$STATUS37" != "200" ] && [ "$STATUS32" != "200" ]; then
+              echo "ERROR: Both Emulator v37.3.10 and v32.1.15 URLs failed HTTP 200 check!"
               exit 1
             fi
           fi
@@ -137,7 +155,7 @@ jobs:
           bash scripts/inspect_gsi.sh "$WORKDIR/gsi" "$WORKDIR/$PORTABLE_DIR_NAME/rom_data"
           df -h /
 
-      - name: Stage 1B & 3 — Resolve pinned Emulator v32.1.15, ARM64 GKI, SDK skeleton, and patch KernelSU LKM
+      - name: Stage 1B & 3 — Resolve Emulator ($EMULATOR_TRACK), ARM64 GKI, SDK skeleton, and patch KernelSU LKM
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -146,6 +164,7 @@ jobs:
             --workdir "$WORKDIR/sdk" \
             --portable-dir "$WORKDIR/$PORTABLE_DIR_NAME" \
             --gki-preference "$GKI_PREFERENCE" \
+            --emulator-track "$EMULATOR_TRACK" \
             --ksu-workdir "$WORKDIR/ksu"
           bash scripts/patch_kernelsu_ramdisk.sh \
             "$WORKDIR/$PORTABLE_DIR_NAME/rom_data" \
@@ -165,7 +184,7 @@ jobs:
             -e "s|__VM_MEMORY_MB__|$VM_MEMORY_MB|g" \
             -e "s|__GPU_BACKEND__|$GPU_BACKEND|g" \
             -e "s|__NO_ANIM_FLAGS__|-no-boot-anim|g" \
-            -e "s|__QEMU_TCG_FLAGS__|-qemu -machine type=virt -accel tcg,thread=multi -no-reboot|g" \
+            -e "s|__QEMU_TCG_FLAGS__|-qemu -machine type=ranchu -cpu max -accel tcg,thread=multi -no-reboot|g" \
             -e "s|__ANIM_SCALE__|0.25|g" \
             portable/Start_PixelOS17.bat > "$PORTABLE_DIR/Start_PixelOS17.bat"
           unix2dos "$PORTABLE_DIR/Start_PixelOS17.bat" 2>/dev/null || sed -i 's/$/\r/' "$PORTABLE_DIR/Start_PixelOS17.bat"
@@ -248,9 +267,9 @@ jobs:
           generate_release_notes: true
           body: |
             ### PixelOS 17 Android Portable VM (Windows x64 — Zero Install)
-            - **Emulator Engine**: Pinned Android Emulator `v32.1.15` (ARM64 TCG multi-thread + SwiftShader DLLs forced in QEMU dir)
+            - **Emulator Engine**: Android Emulator track `${{ env.EMULATOR_TRACK }}` (ARM64 TCG `-cpu max` multi-thread + SwiftShader DLLs forced in QEMU dir)
             - **GSI Source**: `${{ env.GSI_URL }}`
-            - **Root**: Official `tiann/KernelSU` (LKM mode) + `KernelSU.apk` auto-installer
+            - **GKI Policy**: `${{ env.GKI_PREFERENCE }}` (matches official `tiann/KernelSU` LKM + `KernelSU.apk`)
             - **Hardware Target**: Intel Core i5-3475S (`${{ env.VM_CORES }}` cores, `${{ env.VM_MEMORY_MB }}MB` RAM) + Intel HD 2500 (`-gpu ${{ env.GPU_BACKEND }} -accel off`)
             - **Storage**: 2GB sparse `userdata.img` + automatic first-boot NTFS `compact /c` (~7.5GB extracted)
             - **Extraction**: Download all `.7z.*` parts into one folder, extract `.7z.001` with 7-Zip, then run `Start_PixelOS17.bat`.

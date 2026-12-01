@@ -36,10 +36,21 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import lpmake_gpt  # noqa: E402
 
-PINNED_EMULATOR_CANDIDATES = [
-    ("32.1.15", "https://dl.google.com/android/repository/emulator-windows_x64-10696886.zip"),
-    ("31.3.15", "https://dl.google.com/android/repository/emulator-windows_x64-9322596.zip"),
-]
+EMULATOR_TRACK_CANDIDATES = {
+    "auto-37-to-32": [
+        ("37.3.10", "https://dl.google.com/android/repository/emulator-windows_x64-16970787.zip"),
+        ("32.1.15", "https://dl.google.com/android/repository/emulator-windows_x64-10696886.zip"),
+        ("31.3.15", "https://dl.google.com/android/repository/emulator-windows_x64-9322596.zip"),
+    ],
+    "v37.3.10": [
+        ("37.3.10", "https://dl.google.com/android/repository/emulator-windows_x64-16970787.zip"),
+        ("32.1.15", "https://dl.google.com/android/repository/emulator-windows_x64-10696886.zip"),
+    ],
+    "v32.1.15": [
+        ("32.1.15", "https://dl.google.com/android/repository/emulator-windows_x64-10696886.zip"),
+        ("31.3.15", "https://dl.google.com/android/repository/emulator-windows_x64-9322596.zip"),
+    ],
+}
 
 REPO_XML_URLS = [
     "https://dl.google.com/android/repository/repository2-3.xml",
@@ -182,9 +193,9 @@ def list_arm64_sysimgs(
         abi = pkg.findtext(".//abi", "")
         if abi != "arm64-v8a":
             continue
-        api_text = pkg.findtext(".//api-level", "0")
+        api_text = pkg.findtext(".//api-level", "0").strip()
         try:
-            api_level = int(api_text)
+            api_level = int(float(api_text))
         except ValueError:
             continue
         if api_level not in api_order:
@@ -293,17 +304,19 @@ def fetch_official_ksu_assets(kmi: str) -> dict | None:
         apk_asset = None
         for a in assets:
             name = a.get("name", "")
-            if name == f"{kmi}_kernelsu.ko" or (
+            if (
                 name.endswith("_kernelsu.ko")
-                and (name.startswith(f"{kmi}_") or name.startswith(f"{kmi}-"))
+                and "x86_64" not in name
+                and "riscv64" not in name
+                and (
+                    name == f"{kmi}_kernelsu.ko"
+                    or name.startswith(f"lkm-aarch64-{kmi}_")
+                    or name.startswith(f"lkm-aarch64-{kmi}-")
+                    or re.search(rf"(^|[^0-9]){re.escape(kmi)}([^0-9]|$)", name)
+                )
             ):
-                ko_asset = a
-            elif (
-                not ko_asset
-                and name.endswith("_kernelsu.ko")
-                and re.search(rf"(^|[^0-9]){re.escape(kmi)}([^0-9]|$)", name)
-            ):
-                ko_asset = a
+                if ko_asset is None or "aarch64" in name or "arm64" in name:
+                    ko_asset = a
             elif (
                 "ksud" in name
                 and "x86_64" in name
@@ -730,7 +743,8 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--workdir", required=True)
     parser.add_argument("--portable-dir", required=True)
-    parser.add_argument("--gki-preference", default="auto-6.6-to-6.1")
+    parser.add_argument("--gki-preference", default="auto-6.12-to-6.6-to-6.1")
+    parser.add_argument("--emulator-track", default="auto-37-to-32")
     parser.add_argument("--ksu-workdir", required=True)
     args = parser.parse_args()
 
@@ -741,9 +755,12 @@ def main() -> None:
     os.makedirs(rom_data_out, exist_ok=True)
     os.makedirs(emu_out, exist_ok=True)
 
-    print("=== Step 1: Downloading pinned ARM64-compatible Windows Emulator (v32.1.15 / fallback v31.3.15) ===")
+    emu_candidates = EMULATOR_TRACK_CANDIDATES.get(
+        args.emulator_track, EMULATOR_TRACK_CANDIDATES["auto-37-to-32"]
+    )
+    print(f"=== Step 1: Downloading Windows Emulator (track={args.emulator_track}) ===")
     emu_verified = False
-    for emu_ver, emu_url in PINNED_EMULATOR_CANDIDATES:
+    for emu_ver, emu_url in emu_candidates:
         status = check_http_200(emu_url)
         print(f"HTTP {status} for Emulator v{emu_ver}: {emu_url}")
         if status != 200:
@@ -761,28 +778,31 @@ def main() -> None:
 
         emu_path = Path(emu_out)
         emu_exe = emu_path / "emulator.exe"
-        qemu_matches = sorted(emu_path.rglob("qemu-system-aarch64.exe"))
+        qemu_matches = sorted(
+            p for p in emu_path.rglob("qemu-system-aarch64.exe")
+        )
         swift_egl = emu_path / "lib64" / "gles_swiftshader" / "libEGL.dll"
         swift_gles2 = emu_path / "lib64" / "gles_swiftshader" / "libGLESv2.dll"
 
         if emu_exe.is_file() and qemu_matches and swift_egl.is_file() and swift_gles2.is_file():
             qemu_dir = qemu_matches[0].parent
-            shutil.copy2(swift_egl, qemu_dir / "libEGL.dll")
-            shutil.copy2(swift_gles2, qemu_dir / "libGLESv2.dll")
-            print(f"Verified pinned Emulator v{emu_ver}: emulator.exe & {qemu_matches[0].relative_to(emu_path)}")
-            print(f"Copied SwiftShader libEGL.dll & libGLESv2.dll -> {qemu_dir.relative_to(emu_path)}")
+            for dll_src in (swift_egl, swift_gles2, emu_path / "lib64" / "gles_swiftshader" / "libGLES_CM.dll"):
+                if dll_src.is_file():
+                    shutil.copy2(dll_src, qemu_dir / dll_src.name)
+            print(f"Verified Emulator v{emu_ver}: emulator.exe & {qemu_matches[0].relative_to(emu_path)}")
+            print(f"Copied SwiftShader GLES DLLs -> {qemu_dir.relative_to(emu_path)}")
             emu_verified = True
             break
 
         print(
-            f"Pinned Emulator v{emu_ver} missing required binaries "
+            f"Emulator v{emu_ver} missing required binaries "
             f"(emu_exe={emu_exe.is_file()}, qemu={len(qemu_matches)}, "
             f"swift_egl={swift_egl.is_file()}, swift_gles2={swift_gles2.is_file()})."
         )
 
     if not emu_verified:
         raise RuntimeError(
-            "Failed to download and verify pinned Emulator v32.1.15 (or v31.3.15 fallback) with SwiftShader & qemu-system-aarch64.exe."
+            "Failed to download and verify Windows Emulator with SwiftShader & qemu-system-aarch64.exe."
         )
 
     repo_root = parse_xml_first_available(REPO_XML_URLS)
@@ -800,14 +820,18 @@ def main() -> None:
     print(f"Verified platform-tools adb.exe (v{pt_ver}).")
 
     print("=== Step 2: Resolving ARM64 ranchu system-image + matching tiann/KernelSU LKM ===")
-    if args.gki_preference == "6.6-only":
-        api_order = [35]
+    if args.gki_preference == "6.12-only":
+        api_order = [37]
+    elif args.gki_preference == "6.6-only":
+        api_order = [36, 35]
     elif args.gki_preference == "6.1-only":
         api_order = [34]
     elif args.gki_preference == "auto-6.1-to-6.6":
-        api_order = [34, 35]
+        api_order = [34, 36, 35, 37]
+    elif args.gki_preference == "auto-6.6-to-6.1":
+        api_order = [36, 35, 34, 37]
     else:
-        api_order = [35, 34]
+        api_order = [37, 36, 35, 34]
 
     candidates: list[dict] = []
     for source_name, base_url, xml_urls in SYSIMG_SOURCES:

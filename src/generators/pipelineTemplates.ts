@@ -9,15 +9,28 @@ import patchKernelSuSh from '../../scripts/patch_kernelsu_ramdisk.sh?raw';
 import resolveSdkPy from '../../scripts/resolve_sdk.py?raw';
 import verifyBundleSh from '../../scripts/verify_portable_bundle.sh?raw';
 
-export type GkiPreference = 'auto-6.1-to-6.6' | 'auto-6.6-to-6.1' | '6.1-only' | '6.6-only';
+export type GkiPreference =
+  | 'auto-6.12-to-6.6-to-6.1'
+  | '6.12-only'
+  | 'auto-6.6-to-6.1'
+  | 'auto-6.1-to-6.6'
+  | '6.6-only'
+  | '6.1-only';
+export type EmulatorTrack = 'auto-37-to-32' | 'v37.3.10' | 'v32.1.15';
+export type MachineType = 'ranchu' | 'virt';
 export type GpuBackend = 'angle_indirect' | 'swiftshader_indirect' | 'host';
 
 export interface PipelineConfig {
   gsiUrl: string;
   gkiPreference: GkiPreference;
+  emulatorTrack: EmulatorTrack;
+  machineType: MachineType;
   vmCores: number;
   memoryMb: number;
   gpuBackend: GpuBackend;
+  cpuMax: boolean;
+  verboseKmsg: boolean;
+  selinuxPermissive: boolean;
   tcgMultiThread: boolean;
   disableBootAnim: boolean;
   autoInstallKsu: boolean;
@@ -28,10 +41,15 @@ export interface PipelineConfig {
 
 export const DEFAULT_PIPELINE_CONFIG: PipelineConfig = {
   gsiUrl: 'https://sourceforge.net/projects/oneos-mirror/files/images/OneOS_PixelOS17_POCOF7.img.gz/download',
-  gkiPreference: 'auto-6.1-to-6.6',
+  gkiPreference: 'auto-6.12-to-6.6-to-6.1',
+  emulatorTrack: 'auto-37-to-32',
+  machineType: 'ranchu',
   vmCores: 4,
   memoryMb: 3072,
   gpuBackend: 'swiftshader_indirect',
+  cpuMax: true,
+  verboseKmsg: true,
+  selinuxPermissive: true,
   tcgMultiThread: true,
   disableBootAnim: true,
   autoInstallKsu: true,
@@ -88,17 +106,17 @@ export const ASSERTION_MATRIX: AssertionRule[] = [
   {
     id: 'emulator-binaries',
     stage: 'Stage 1: Acquisition',
-    target: 'Pinned Emulator v32.1.15 (10696886) + ADB',
-    check: 'CI HTTP 200 pre-flight + verify emulator.exe, qemu-system-aarch64.exe (ARM64 TCG), adb.exe',
-    threshold: 'PE32+ x86-64 executable magic verified via file (v31.3.15 fallback)',
-    onFailure: 'Fall back to v31.3.15 or exit 1 if binary missing',
+    target: 'Android Emulator (v37.3.10 / v32.1.15) + ADB',
+    check: 'CI HTTP 200 pre-flight + verify emulator.exe, qemu-system-aarch64(-headless).exe, adb.exe & Qt5/Qt6 DLLs',
+    threshold: 'PE32+ x86-64 executable magic verified via file (v37.3.10 -> v32.1.15 -> v31.3.15)',
+    onFailure: 'Fall back cleanly or exit 1 if binary missing',
   },
   {
     id: 'swiftshader-dlls',
     stage: 'Stage 1: Acquisition',
     target: 'SwiftShader Software Rendering DLLs',
-    check: 'Copy gles_swiftshader/libEGL.dll & libGLESv2.dll into emulator/qemu/windows-x86_64/',
-    threshold: 'Both DLLs co-located beside qemu-system-aarch64.exe',
+    check: 'Copy gles_swiftshader/libEGL.dll, libGLESv2.dll & libGLES_CM.dll into emulator/qemu/windows-x86_64/',
+    threshold: 'Core SwiftShader DLLs co-located beside qemu-system-aarch64(-headless).exe',
     onFailure: 'exit 1 so Windows DLL loader never picks gles_angle',
   },
   {
@@ -137,8 +155,8 @@ export const ASSERTION_MATRIX: AssertionRule[] = [
     id: 'kmi-match',
     stage: 'Stage 3: KernelSU',
     target: 'rom_data/kernel-ranchu KMI vs tiann/KernelSU',
-    check: 'Regex Linux version X.Y.Z-androidNN-M -> match *_kernelsu.ko (AOSP + google_apis fallback)',
-    threshold: '100% exact KMI match (GKI 6.1 -> fallback 6.6)',
+    check: 'Regex Linux version X.Y.Z-androidNN-M -> match aarch64 *_kernelsu.ko (API 37.0 6.12 -> 36/35 6.6 -> 34 6.1)',
+    threshold: '100% exact ARM64 KMI match (default API 37.0 android16-6.12)',
     onFailure: 'exit 1 if no AOSP/Google APIs ARM64 kernel matches official KSU release',
   },
   {
@@ -160,9 +178,9 @@ export const ASSERTION_MATRIX: AssertionRule[] = [
   {
     id: 'portable-paths',
     stage: 'Stage 4: Portable VM',
-    target: 'Direct qemu-system-aarch64.exe Launch & Self-Contained AVD',
-    check: 'Bypass emulator.exe API>=28 check; pass -no-window, -qemu -machine type=virt -no-reboot, bootanim toggle (OFF default), and panic Call trace capture',
-    threshold: 'All required ROM bundle files, Qt/lib64 DLLs & PE32+ binaries verified',
+    target: 'Direct QEMU ARM64 Launch & Live EL0/Init Diagnostics',
+    check: 'Launch headless/windowed qemu-system-aarch64 with -cpu max, -machine type=ranchu/virt, -show-kernel -verbose, -selinux permissive, and panic capture',
+    threshold: 'All required ROM bundle files, Qt5/Qt6 DLLs & PE32+ binaries verified',
     onFailure: 'verify_portable_bundle.sh exits 1',
   },
   {
@@ -183,11 +201,21 @@ export const ASSERTION_MATRIX: AssertionRule[] = [
   },
 ];
 
+function buildQemuTcgFlag(config: PipelineConfig): string {
+  const parts = ['-qemu', '-machine', `type=${config.machineType}`];
+  if (config.cpuMax) {
+    parts.push('-cpu', 'max');
+  }
+  if (config.tcgMultiThread) {
+    parts.push('-accel', 'tcg,thread=multi');
+  }
+  parts.push('-no-reboot');
+  return parts.join(' ');
+}
+
 export function generateWorkflowYaml(config: PipelineConfig): string {
   const noAnimFlag = config.disableBootAnim ? '-no-boot-anim' : '';
-  const qemuFlag = config.tcgMultiThread
-    ? '-qemu -machine type=virt -accel tcg,thread=multi -no-reboot'
-    : '-qemu -machine type=virt -no-reboot';
+  const qemuFlag = buildQemuTcgFlag(config);
   return `name: Build PixelOS 17 Portable Android VM
 
 on:
@@ -207,10 +235,21 @@ on:
         type: choice
         default: "${config.gkiPreference}"
         options:
-          - "auto-6.1-to-6.6"
+          - "auto-6.12-to-6.6-to-6.1"
+          - "6.12-only"
           - "auto-6.6-to-6.1"
-          - "6.1-only"
+          - "auto-6.1-to-6.6"
           - "6.6-only"
+          - "6.1-only"
+      emulator_track:
+        description: "Android Emulator binary track (v37.3.10 recommended for Android 16/17 GKI 6.12)"
+        required: true
+        type: choice
+        default: "${config.emulatorTrack}"
+        options:
+          - "auto-37-to-32"
+          - "v37.3.10"
+          - "v32.1.15"
       vm_cores:
         description: "CPU cores allocated to QEMU/Emulator (i5-3475S = 4 physical cores)"
         required: true
@@ -236,6 +275,7 @@ env:
   WORKDIR: /tmp/vm_build
   GSI_URL: \${{ inputs.gsi_url || '${config.gsiUrl}' }}
   GKI_PREFERENCE: \${{ inputs.gki_preference || '${config.gkiPreference}' }}
+  EMULATOR_TRACK: \${{ inputs.emulator_track || '${config.emulatorTrack}' }}
   VM_CORES: \${{ inputs.vm_cores || '${config.vmCores}' }}
   VM_MEMORY_MB: \${{ inputs.vm_memory_mb || '${config.memoryMb}' }}
   GPU_BACKEND: \${{ inputs.gpu_backend || '${config.gpuBackend}' }}
@@ -274,19 +314,25 @@ jobs:
           mkdir -p "$WORKDIR" "$WORKDIR/sdk" "$WORKDIR/gsi" "$WORKDIR/ksu" "$WORKDIR/$PORTABLE_DIR_NAME"
           chmod +x scripts/*.sh scripts/*.py
 
-      - name: Verify pinned Emulator v32.1.15 download URL (HTTP 200)
+      - name: Verify Android Emulator download URL (HTTP 200)
         run: |
           set -euo pipefail
-          URL="https://dl.google.com/android/repository/emulator-windows_x64-10696886.zip"
-          STATUS=$(curl -sIL -o /dev/null -w "%{http_code}" "$URL")
-          echo "HTTP status for Emulator v32.1.15 ($URL) -> $STATUS"
-          if [ "$STATUS" != "200" ]; then
-            echo "WARNING: Primary v32.1.15 returned HTTP $STATUS, checking fallback v31.3.15..."
-            FB_URL="https://dl.google.com/android/repository/emulator-windows_x64-9322596.zip"
-            FB_STATUS=$(curl -sIL -o /dev/null -w "%{http_code}" "$FB_URL")
-            echo "HTTP status for Emulator v31.3.15 ($FB_URL) -> $FB_STATUS"
-            if [ "$FB_STATUS" != "200" ]; then
-              echo "ERROR: Both Emulator v32.1.15 and v31.3.15 URLs failed HTTP 200 check!"
+          URL37="https://dl.google.com/android/repository/emulator-windows_x64-16970787.zip"
+          URL32="https://dl.google.com/android/repository/emulator-windows_x64-10696886.zip"
+          if [ "$EMULATOR_TRACK" = "v32.1.15" ]; then
+            STATUS=$(curl -sIL -o /dev/null -w "%{http_code}" "$URL32")
+            echo "HTTP status for Emulator v32.1.15 ($URL32) -> $STATUS"
+            [ "$STATUS" = "200" ]
+          elif [ "$EMULATOR_TRACK" = "v37.3.10" ]; then
+            STATUS=$(curl -sIL -o /dev/null -w "%{http_code}" "$URL37")
+            echo "HTTP status for Emulator v37.3.10 ($URL37) -> $STATUS"
+            [ "$STATUS" = "200" ]
+          else
+            STATUS37=$(curl -sIL -o /dev/null -w "%{http_code}" "$URL37")
+            STATUS32=$(curl -sIL -o /dev/null -w "%{http_code}" "$URL32")
+            echo "HTTP status: v37.3.10 -> $STATUS37 | v32.1.15 -> $STATUS32"
+            if [ "$STATUS37" != "200" ] && [ "$STATUS32" != "200" ]; then
+              echo "ERROR: Both Emulator v37.3.10 and v32.1.15 URLs failed HTTP 200 check!"
               exit 1
             fi
           fi
@@ -327,7 +373,7 @@ jobs:
           bash scripts/inspect_gsi.sh "$WORKDIR/gsi" "$WORKDIR/$PORTABLE_DIR_NAME/rom_data"
           df -h /
 
-      - name: Stage 1B & 3 — Resolve pinned Emulator v32.1.15, ARM64 GKI, SDK skeleton, and patch KernelSU LKM
+      - name: Stage 1B & 3 — Resolve Emulator ($EMULATOR_TRACK), ARM64 GKI, SDK skeleton, and patch KernelSU LKM
         env:
           GITHUB_TOKEN: \${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -336,6 +382,7 @@ jobs:
             --workdir "$WORKDIR/sdk" \\
             --portable-dir "$WORKDIR/$PORTABLE_DIR_NAME" \\
             --gki-preference "$GKI_PREFERENCE" \\
+            --emulator-track "$EMULATOR_TRACK" \\
             --ksu-workdir "$WORKDIR/ksu"
           bash scripts/patch_kernelsu_ramdisk.sh \\
             "$WORKDIR/$PORTABLE_DIR_NAME/rom_data" \\
@@ -438,9 +485,9 @@ jobs:
           generate_release_notes: true
           body: |
             ### PixelOS 17 Android Portable VM (Windows x64 — Zero Install)
-            - **Emulator Engine**: Pinned Android Emulator \`v32.1.15\` (ARM64 TCG multi-thread + SwiftShader DLLs forced in QEMU dir)
+            - **Emulator Engine**: Android Emulator track \`\${{ env.EMULATOR_TRACK }}\` (ARM64 TCG multi-thread + SwiftShader DLLs forced in QEMU dir)
             - **GSI Source**: \`\${{ env.GSI_URL }}\`
-            - **Root**: Dual \`rom_data/ramdisk_stock.img\` & \`ramdisk_ksu.img\` (Official \`tiann/KernelSU\` LKM)
+            - **GKI Policy**: \`\${{ env.GKI_PREFERENCE }}\` (Dual \`ramdisk_stock.img\` & \`ramdisk_ksu.img\` with \`tiann/KernelSU\` LKM)
             - **Hardware Target**: Intel Core i5-3475S (\`\${{ env.VM_CORES }}\` cores, \`\${{ env.VM_MEMORY_MB }}\` MB RAM) + Intel HD 2500 (\`-gpu \${{ env.GPU_BACKEND }} -accel off\`)
             - **Storage**: 2GB sparse \`userdata.img\` + first-boot NTFS \`compact /c\` (~7.5GB extracted)
             - **Startup**: Run \`Start_PixelOS17.bat\` or pair with \`PixelOS_Launcher_Portable.zip\`.
@@ -452,9 +499,15 @@ jobs:
 
 export function generateStartBatch(config: PipelineConfig): string {
   const noAnimFlag = config.disableBootAnim ? '-no-boot-anim' : '';
-  const qemuFlag = config.tcgMultiThread
-    ? '-qemu -machine type=virt -accel tcg,thread=multi -no-reboot'
-    : '-qemu -machine type=virt -no-reboot';
+  const qemuFlag = buildQemuTcgFlag(config);
+  const extraEmuFlags = [
+    '-show-kernel',
+    ...(config.verboseKmsg ? ['-verbose'] : []),
+    ...(config.selinuxPermissive ? ['-selinux', 'permissive'] : []),
+    ...(config.machineType === 'ranchu' ? ['-no-audio'] : []),
+    '-no-window',
+    ...(noAnimFlag ? [noAnimFlag] : []),
+  ].join(' ');
   const postBootSpawn = config.autoInstallKsu
     ? `    start "" /b cmd /c ""%~f0" --post-boot"`
     : '';
@@ -476,7 +529,8 @@ set "ANDROID_SDK_HOME=%VM_ROOT%\\data"
 set "ANDROID_AVD_HOME=%VM_ROOT%\\avd"
 set "ANDROID_EMULATOR_HOME=%VM_ROOT%\\data\\.android"
 set "EMU_DIR=%VM_ROOT%\\emulator"
-set "QEMU_EXE=%EMU_DIR%\\qemu\\windows-x86_64\\qemu-system-aarch64.exe"
+set "QEMU_EXE=%EMU_DIR%\\qemu\\windows-x86_64\\qemu-system-aarch64-headless.exe"
+if not exist "%QEMU_EXE%" set "QEMU_EXE=%EMU_DIR%\\qemu\\windows-x86_64\\qemu-system-aarch64.exe"
 set "ADB_EXE=%EMU_DIR%\\platform-tools\\adb.exe"
 set "KSU_APK=%VM_ROOT%\\tools\\apk\\KernelSU.apk"
 set "ROM_DIR=%VM_ROOT%\\rom_data"
@@ -486,8 +540,8 @@ if "%~1"=="--post-boot" goto :post_boot
 if not exist "%ANDROID_SDK_HOME%\\.android" mkdir "%ANDROID_SDK_HOME%\\.android"
 if not exist "%ANDROID_AVD_HOME%\\PixelOS17.avd" mkdir "%ANDROID_AVD_HOME%\\PixelOS17.avd"
 
-:: Detect guest API level dynamically from rom_data\\build.prop (fallback 35)
-set "API_LEVEL=35"
+:: Detect guest API level dynamically from rom_data\\build.prop (fallback 37)
+set "API_LEVEL=37"
 if exist "%ROM_DIR%\\build.prop" (
     for /f "tokens=2 delims==" %%A in ('findstr /b "ro.build.version.sdk=" "%ROM_DIR%\\build.prop" 2^>nul') do set "API_LEVEL=%%A"
 )
@@ -501,18 +555,18 @@ if exist "%ROM_DIR%\\build.prop" (
 ) > "%ANDROID_AVD_HOME%\\PixelOS17.ini"
 
 if not exist "%QEMU_EXE%" (
-    echo [ERROR] Missing qemu-system-aarch64.exe at "%QEMU_EXE%"
+    echo [ERROR] Missing qemu-system-aarch64 executable at "%QEMU_EXE%"
     pause
     exit /b 1
 )
 
 echo ============================================================================
-echo   PixelOS 17 Portable Android VM (QEMU ARM64 v32.1.15 + SwiftShader + KSU)
+echo   PixelOS 17 Portable Android VM (QEMU ARM64 + SwiftShader + KernelSU)
 echo   Hardware Profile: ${config.vmCores} Cores / ${config.memoryMb} MB RAM / GPU: ${config.gpuBackend} / API %API_LEVEL%
 echo ============================================================================
 echo.
 
-:: Replicate emulator.exe library/Qt env setup and launch qemu-system-aarch64.exe directly
+:: Replicate emulator.exe library/Qt env setup and launch qemu-system-aarch64 directly
 :: (bypasses emulator.exe wrapper's hardcoded ARM64 apiLevel>=28 check)
 set "QEMU_DIR=%EMU_DIR%\\qemu\\windows-x86_64"
 set "LIB64_DIR=%EMU_DIR%\\lib64"
@@ -532,6 +586,7 @@ set "PATH=%SWIFT_DIR%;%QT_LIB_DIR%;%LIB64_DIR%;%QEMU_DIR%;%PATH%"
 if exist "%QEMU_DIR%" (
     if exist "%SWIFT_DIR%\\libEGL.dll" copy /Y "%SWIFT_DIR%\\libEGL.dll" "%QEMU_DIR%\\libEGL.dll" >nul 2>&1
     if exist "%SWIFT_DIR%\\libGLESv2.dll" copy /Y "%SWIFT_DIR%\\libGLESv2.dll" "%QEMU_DIR%\\libGLESv2.dll" >nul 2>&1
+    if exist "%SWIFT_DIR%\\libGLES_CM.dll" copy /Y "%SWIFT_DIR%\\libGLES_CM.dll" "%QEMU_DIR%\\libGLES_CM.dll" >nul 2>&1
 )
 
 :: One-time NTFS transparent compression to save ~4GB disk space on Windows
@@ -544,7 +599,7 @@ if not exist "%ROM_DIR%\\.ntfs_compacted" (
 
 :: Clean stale AVD running locks from previous crashed launches
 if exist "%LOCALAPPDATA%\\Temp\\avd\\running" (
-    tasklist /fi "imagename eq qemu-system-aarch64.exe" 2>nul | find /i "qemu-system-aarch64.exe" >nul
+    tasklist /fi "imagename eq qemu-system-aarch64*" 2>nul | find /i "qemu-system-aarch64" >nul
     if errorlevel 1 del /f /q "%LOCALAPPDATA%\\Temp\\avd\\running\\*" >nul 2>&1
 )
 
@@ -574,7 +629,8 @@ if exist "%ROM_DIR%\\encryptionkey.img" set ENC_ARG=-encryption-key "%ROM_DIR%\\
   -accel off ^
   -feature -WindowsHypervisorPlatform,-Vulkan ^
   -no-snapshot -no-snapshot-save -no-snapshot-load ^
-  ${noAnimFlag ? `${noAnimFlag} ^\n  ` : ''}${qemuFlag}
+  ${extraEmuFlags} ^
+  ${qemuFlag}
 
 goto :eof
 
@@ -605,13 +661,14 @@ export function buildReadme(config: PipelineConfig): string {
 
 Generated by **PixelOS VM Studio**. Push this repository bundle to GitHub — **\`Build PixelOS 17 Portable Android VM\`** will trigger automatically on push to \`main\`/\`master\` (and can also be triggered manually via **Actions -> workflow_dispatch**):
 
-1. **\`Build PixelOS 17 Portable Android VM\`** (\`ubuntu-latest\`): Verifies HTTP 200 and bundles pinned Emulator \`v32.1.15\` (ARM64 TCG + SwiftShader DLLs forced in QEMU dir), dissects GSI into GPT+AVB0(disabled)+\`super\` \`system.img\` + 2GB sparse \`userdata.img\`, patches vendor/ramdisk \`fstab.ranchu\` & ADB setup, sets up API-matched SDK skeleton without \`VerifiedBootParams.textproto\`, builds \`rom_data/ramdisk_stock.img\` & \`ramdisk_ksu.img\`, and fast-compresses (\`-mx=1\`) split \`< 1.9 GB\` 7z volumes to GitHub Releases.
+1. **\`Build PixelOS 17 Portable Android VM\`** (\`ubuntu-latest\`): Resolves Android Emulator (\`${config.emulatorTrack}\`, default \`v37.3.10\` with \`v32.1.15\` fallback, ARM64 TCG + SwiftShader DLLs forced in QEMU dir), dissects GSI into GPT+AVB0(disabled)+\`super\` \`system.img\` + 2GB sparse \`userdata.img\`, patches vendor/ramdisk \`fstab.ranchu\` & ADB setup, sets up API-matched SDK skeleton (\`${config.gkiPreference}\`, default API 37.0 GKI 6.12) without \`VerifiedBootParams.textproto\`, builds \`rom_data/ramdisk_stock.img\` & \`ramdisk_ksu.img\`, and fast-compresses (\`-mx=1\`) split \`< 1.9 GB\` 7z volumes to GitHub Releases.
 2. **\`Build PixelOS Desktop Launcher (Windows x64)\`** (\`windows-latest\`): Downloads latest \`Genymobile/scrcpy\` win64 into \`tools/scrcpy/\`, compiles standalone \`PixelOS_Launcher.exe\` with PyInstaller, and publishes \`PixelOS_Launcher_Portable.zip\` to GitHub Releases.
 
 ## Configured Profile
 - **Default GSI URL**: \`${config.gsiUrl}\`
-- **GKI Kernel Policy**: \`${config.gkiPreference}\`
-- **Hardware Profile**: ${config.vmCores} CPU cores · ${config.memoryMb} MB RAM · \`-gpu ${config.gpuBackend}\` · \`-accel off\`
+- **GKI Kernel Policy**: \`${config.gkiPreference}\` · **Emulator Track**: \`${config.emulatorTrack}\`
+- **Hardware Profile**: ${config.vmCores} CPU cores · ${config.memoryMb} MB RAM · \`-machine type=${config.machineType}\` · \`${config.cpuMax ? '-cpu max' : 'default ARM64 CPU'}\` · \`-gpu ${config.gpuBackend}\` · \`-accel off\`
+- **Boot & SELinux Flags**: \`-show-kernel\` · \`${config.verboseKmsg ? '-verbose' : 'quiet'}\` · \`${config.selinuxPermissive ? '-selinux permissive' : 'selinux enforcing'}\`
 - **Post-Boot UI Boost**: Animation scale \`${config.animationScale}x\` · Blur disabled · Fixed performance mode
 `;
 }
@@ -625,7 +682,7 @@ export function getAllGeneratedFiles(config: PipelineConfig): GeneratedFileItem[
       language: 'yaml',
       executable: false,
       stage: 'Workflow 1 · Ubuntu ROM Builder',
-      description: 'Auto-runs on commit push & workflow_dispatch; bundles Emulator v32.1.15, SwiftShader, GPT+super+vbmeta, API-matched SDK, 2GB userdata, and -mx=1 split 7z.',
+      description: 'Auto-runs on commit push & workflow_dispatch; bundles Emulator v37.3.10/v32.1.15, SwiftShader, GPT+super+vbmeta, API-matched SDK (37.0 GKI 6.12), 2GB userdata, and -mx=1 split 7z.',
       content: generateWorkflowYaml(config),
     },
     {
@@ -645,7 +702,7 @@ export function getAllGeneratedFiles(config: PipelineConfig): GeneratedFileItem[
       language: 'python',
       executable: false,
       stage: 'Desktop GUI · CustomTkinter + windnd',
-      description: 'Zero-install Windows launcher with Win32 Job Object guard, live QEMU kernel log streaming, SwiftShader/-accel off, Scrcpy, APK/XAPK installer, GSF ID, and +10GB resize2fs.',
+      description: 'Zero-install Windows launcher with Win32 Job Object guard, -cpu max, verbose kmsg, SELinux permissive, Ranchu/Virt profiles, Scrcpy, APK/XAPK installer, GSF ID, and +10GB resize2fs.',
       content: pixelosLauncherPy,
     },
     {
@@ -665,7 +722,7 @@ export function getAllGeneratedFiles(config: PipelineConfig): GeneratedFileItem[
       language: 'batch',
       executable: false,
       stage: 'Stage 4 · Self-Healing Startup Script',
-      description: 'Runs adb start-server, NTFS compact /c, sets Qt/lib64 env, and launches qemu-system-aarch64.exe directly (bypassing emulator.exe API>=28 check).',
+      description: 'Runs adb start-server, NTFS compact /c, sets Qt5/Qt6 & lib64 env, and launches qemu-system-aarch64(-headless).exe directly with -cpu max & verbose kmsg.',
       content: generateStartBatch(config),
     },
     {
@@ -684,8 +741,8 @@ export function getAllGeneratedFiles(config: PipelineConfig): GeneratedFileItem[
       label: 'resolve_sdk.py',
       language: 'python',
       executable: true,
-      stage: 'Stage 1 & 3 · Emulator v32.1.15 + Super/Vendor + KMI',
-      description: 'Pins Emulator v32.1.15, patches vendor/ramdisk fstab & ADB setup, assembles GPT+AVB0+super system.img, builds API-matched SDK skeleton, and matches KernelSU LKM.',
+      stage: 'Stage 1 & 3 · Emulator v37/v32 + Super/Vendor + KMI',
+      description: 'Resolves Emulator v37.3.10/v32.1.15, patches vendor/ramdisk fstab & ADB setup, assembles GPT+AVB0+super system.img, builds API-37/36/35/34 SDK skeleton, and matches ARM64 KernelSU LKM.',
       content: resolveSdkPy,
     },
     {

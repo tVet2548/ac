@@ -50,6 +50,7 @@ CONFIG_PATH = BASE_DIR / "config.json"
 EMULATOR_DIR = BASE_DIR / "emulator"
 EMULATOR_EXE = EMULATOR_DIR / "emulator.exe"
 QEMU_AARCH64_EXE = EMULATOR_DIR / "qemu" / "windows-x86_64" / "qemu-system-aarch64.exe"
+QEMU_AARCH64_HEADLESS_EXE = EMULATOR_DIR / "qemu" / "windows-x86_64" / "qemu-system-aarch64-headless.exe"
 ADB_EXE = EMULATOR_DIR / "platform-tools" / "adb.exe"
 ROM_DATA_DIR = BASE_DIR / "rom_data"
 AVD_DIR = BASE_DIR / "avd"
@@ -85,7 +86,10 @@ DEFAULT_CONFIG: dict = {
     "scrcpy_no_audio": False,
     "show_boot_anim": False,
     "show_qemu_window": False,
-    "qemu_profile": "virt_standard",
+    "cpu_max": True,
+    "verbose_kmsg": True,
+    "selinux_permissive": True,
+    "qemu_profile": "ranchu_no_audio",
     "scrcpy_bitrate": "8M",
     "scrcpy_max_fps": 60,
 }
@@ -105,7 +109,7 @@ def read_rom_api_level() -> str:
                         return val
         except Exception:
             pass
-    return "35"
+    return "37"
 
 
 def load_config() -> dict:
@@ -480,6 +484,9 @@ class PixelOSLauncherApp(ctk.CTk):
         self.no_audio_var = tk.BooleanVar(value=False)
         self.show_boot_anim_var = tk.BooleanVar(value=False)
         self.show_qemu_var = tk.BooleanVar(value=False)
+        self.cpu_max_var = tk.BooleanVar(value=True)
+        self.verbose_kmsg_var = tk.BooleanVar(value=True)
+        self.selinux_permissive_var = tk.BooleanVar(value=True)
 
         ctk.CTkSwitch(
             mod_frame,
@@ -521,17 +528,39 @@ class PixelOSLauncherApp(ctk.CTk):
             text="Hiện cửa sổ QEMU gốc (Debug khi theo dõi boot)",
             variable=self.show_qemu_var,
             command=self._sync_ui_to_config,
-        ).grid(row=7, column=0, padx=14, pady=(3, 6), sticky="w")
+        ).grid(row=7, column=0, padx=14, pady=3, sticky="w")
+
+        ctk.CTkSwitch(
+            mod_frame,
+            text="Giả lập CPU -cpu max (ARMv8.x LSE/PAC/BTI cho Android 15-17)",
+            variable=self.cpu_max_var,
+            command=self._sync_ui_to_config,
+        ).grid(row=8, column=0, padx=14, pady=3, sticky="w")
+
+        ctk.CTkSwitch(
+            mod_frame,
+            text="Verbose Kernel & Init Logs (in log kernel/init live)",
+            variable=self.verbose_kmsg_var,
+            command=self._sync_ui_to_config,
+        ).grid(row=9, column=0, padx=14, pady=3, sticky="w")
+
+        ctk.CTkSwitch(
+            mod_frame,
+            text="SELinux Permissive (-selinux permissive cho Custom GSI)",
+            variable=self.selinux_permissive_var,
+            command=self._sync_ui_to_config,
+        ).grid(row=10, column=0, padx=14, pady=(3, 6), sticky="w")
 
         qemu_row = ctk.CTkFrame(mod_frame, fg_color="transparent")
-        qemu_row.grid(row=8, column=0, padx=14, pady=(2, 10), sticky="ew")
+        qemu_row.grid(row=11, column=0, padx=14, pady=(2, 10), sticky="ew")
         qemu_row.grid_columnconfigure(1, weight=1)
         ctk.CTkLabel(qemu_row, text="Hồ sơ QEMU:", width=90, anchor="w").grid(row=0, column=0, sticky="w")
         self.qemu_profile_menu = ctk.CTkOptionMenu(
             qemu_row,
             values=[
-                "Virt Chuẩn (Audio/WiFi PCI)",
+                "Ranchu Không PCI (-no-audio, Khuyên dùng)",
                 "Virt Tối Giản (Tắt PCI Audio/WiFi/Vsock)",
+                "Virt Chuẩn (Audio/WiFi PCI)",
             ],
             command=self._on_qemu_profile_change,
         )
@@ -568,7 +597,7 @@ class PixelOSLauncherApp(ctk.CTk):
 
         ctk.CTkLabel(
             action_bar,
-            text="Cố định: Emulator v32.1.15 · -gpu swiftshader_indirect · -accel off · TCG multi",
+            text="ARM64 TCG · -gpu swiftshader_indirect · -accel off · TCG multi",
             font=ctk.CTkFont(family="Consolas", size=11),
             text_color="#94A3B8",
         ).pack(side="right", padx=14)
@@ -788,11 +817,17 @@ class PixelOSLauncherApp(ctk.CTk):
         self.no_audio_var.set(bool(self.cfg.get("scrcpy_no_audio", False)))
         self.show_boot_anim_var.set(bool(self.cfg.get("show_boot_anim", False)))
         self.show_qemu_var.set(bool(self.cfg.get("show_qemu_window", False)))
-        profile_label = (
-            "Virt Tối Giản (Tắt PCI Audio/WiFi/Vsock)"
-            if self.cfg.get("qemu_profile", "virt_standard") == "virt_minimal"
-            else "Virt Chuẩn (Audio/WiFi PCI)"
-        )
+        self.cpu_max_var.set(bool(self.cfg.get("cpu_max", True)))
+        self.verbose_kmsg_var.set(bool(self.cfg.get("verbose_kmsg", True)))
+        self.selinux_permissive_var.set(bool(self.cfg.get("selinux_permissive", True)))
+
+        qemu_profile = self.cfg.get("qemu_profile", "ranchu_no_audio")
+        if qemu_profile == "virt_minimal":
+            profile_label = "Virt Tối Giản (Tắt PCI Audio/WiFi/Vsock)"
+        elif qemu_profile == "virt_standard":
+            profile_label = "Virt Chuẩn (Audio/WiFi PCI)"
+        else:
+            profile_label = "Ranchu Không PCI (-no-audio, Khuyên dùng)"
         self.qemu_profile_menu.set(profile_label)
 
     def _populate_res_entries(self, w: int, h: int, dpi: int) -> None:
@@ -807,6 +842,9 @@ class PixelOSLauncherApp(ctk.CTk):
         self.cfg["scrcpy_no_audio"] = bool(self.no_audio_var.get())
         self.cfg["show_boot_anim"] = bool(self.show_boot_anim_var.get())
         self.cfg["show_qemu_window"] = bool(self.show_qemu_var.get())
+        self.cfg["cpu_max"] = bool(self.cpu_max_var.get())
+        self.cfg["verbose_kmsg"] = bool(self.verbose_kmsg_var.get())
+        self.cfg["selinux_permissive"] = bool(self.selinux_permissive_var.get())
         try:
             self.cfg["custom_width"] = max(320, int(self.width_entry.get().strip()))
             self.cfg["custom_height"] = max(480, int(self.height_entry.get().strip()))
@@ -841,7 +879,12 @@ class PixelOSLauncherApp(ctk.CTk):
         self._log(f"Đã chuyển chế độ boot sang: {choice}")
 
     def _on_qemu_profile_change(self, choice: str) -> None:
-        self.cfg["qemu_profile"] = "virt_minimal" if "Tối Giản" in choice else "virt_standard"
+        if "Ranchu" in choice:
+            self.cfg["qemu_profile"] = "ranchu_no_audio"
+        elif "Tối Giản" in choice:
+            self.cfg["qemu_profile"] = "virt_minimal"
+        else:
+            self.cfg["qemu_profile"] = "virt_standard"
         save_config(self.cfg)
         self._log(f"Đã chuyển hồ sơ QEMU sang: {choice}")
 
@@ -1099,7 +1142,7 @@ class PixelOSLauncherApp(ctk.CTk):
                 env["PATH"] = os.pathsep.join(dll_search_dirs) + os.pathsep + env.get("PATH", "")
 
             if qemu_dir.is_dir() and swift_dir.is_dir():
-                for dll_name in ("libEGL.dll", "libGLESv2.dll"):
+                for dll_name in ("libEGL.dll", "libGLESv2.dll", "libGLES_CM.dll"):
                     src_dll = swift_dir / dll_name
                     if src_dll.is_file():
                         try:
@@ -1107,7 +1150,11 @@ class PixelOSLauncherApp(ctk.CTk):
                         except Exception:
                             pass
 
-            if sys.platform == "win32" and not is_process_running_windows("qemu-system-aarch64.exe"):
+            qemu_running = (
+                is_process_running_windows("qemu-system-aarch64.exe")
+                or is_process_running_windows("qemu-system-aarch64-headless.exe")
+            )
+            if sys.platform == "win32" and not qemu_running:
                 avd_run_dirs = {Path(tempfile.gettempdir()) / "avd" / "running"}
                 local_appdata = os.environ.get("LOCALAPPDATA", "")
                 if local_appdata:
@@ -1128,15 +1175,34 @@ class PixelOSLauncherApp(ctk.CTk):
 
             api_level = read_rom_api_level()
             enc_key_path = ROM_DATA_DIR / "encryptionkey.img"
-            qemu_profile = self.cfg.get("qemu_profile", "virt_standard")
+            qemu_profile = self.cfg.get("qemu_profile", "ranchu_no_audio")
             show_boot_anim = bool(self.cfg.get("show_boot_anim", False))
-            feature_flags = (
-                "-WindowsHypervisorPlatform,-Vulkan,-VirtioSndCard,-VirtioWifi,-VirtioVsockPipe,-VirtioInput"
-                if qemu_profile == "virt_minimal"
-                else "-WindowsHypervisorPlatform,-Vulkan"
+            show_qemu_window = bool(self.cfg.get("show_qemu_window", False))
+            cpu_max = bool(self.cfg.get("cpu_max", True))
+            verbose_kmsg = bool(self.cfg.get("verbose_kmsg", True))
+            selinux_permissive = bool(self.cfg.get("selinux_permissive", True))
+
+            qemu_bin = (
+                QEMU_AARCH64_HEADLESS_EXE
+                if (not show_qemu_window and QEMU_AARCH64_HEADLESS_EXE.is_file())
+                else QEMU_AARCH64_EXE
             )
+
+            if qemu_profile == "virt_minimal":
+                machine_type = "virt"
+                feature_flags = "-WindowsHypervisorPlatform,-Vulkan,-VirtioSndCard,-VirtioWifi,-VirtioVsockPipe,-VirtioInput"
+                no_audio_flag = True
+            elif qemu_profile == "virt_standard":
+                machine_type = "virt"
+                feature_flags = "-WindowsHypervisorPlatform,-Vulkan"
+                no_audio_flag = False
+            else:
+                machine_type = "ranchu"
+                feature_flags = "-WindowsHypervisorPlatform,-Vulkan"
+                no_audio_flag = True
+
             cmd = [
-                str(QEMU_AARCH64_EXE),
+                str(qemu_bin),
                 "-avd", "PixelOS17",
                 "-sysdir", str(ROM_DATA_DIR),
                 "-kernel", str(ROM_DATA_DIR / "kernel-ranchu"),
@@ -1159,21 +1225,31 @@ class PixelOSLauncherApp(ctk.CTk):
                 "-no-snapshot-load",
                 "-show-kernel",
             ])
-            if qemu_profile == "virt_minimal":
+            if verbose_kmsg:
+                cmd.append("-verbose")
+            if selinux_permissive:
+                cmd.extend(["-selinux", "permissive"])
+            if no_audio_flag:
                 cmd.append("-no-audio")
             if not show_boot_anim:
                 cmd.append("-no-boot-anim")
-            if not self.cfg.get("show_qemu_window", False):
+            if not show_qemu_window:
                 cmd.append("-no-window")
             if preset != "Native / Default":
                 cmd.extend(["-skin", f"{w}x{h}"])
-            cmd.extend(["-qemu", "-machine", "type=virt", "-accel", "tcg,thread=multi", "-no-reboot"])
+            cmd.extend(["-qemu", "-machine", f"type={machine_type}"])
+            if cpu_max:
+                cmd.extend(["-cpu", "max"])
+            cmd.extend(["-accel", "tcg,thread=multi", "-no-reboot"])
 
             self._log(
-                f"Khởi chạy trực tiếp qemu-system-aarch64.exe (API {api_level}, {self.cfg['cpu_cores']} nhân, {self.cfg['ram_mb']} MB, ramdisk={ramdisk_path.name}, machine=virt, profile={qemu_profile}, bootanim={'ON' if show_boot_anim else 'OFF'})"
+                f"Khởi chạy {qemu_bin.name} (API {api_level}, {self.cfg['cpu_cores']} nhân, {self.cfg['ram_mb']} MB, "
+                f"ramdisk={ramdisk_path.name}, machine={machine_type}, cpu={'max' if cpu_max else 'default'}, "
+                f"profile={qemu_profile}, selinux={'permissive' if selinux_permissive else 'enforcing'}, "
+                f"verbose={'ON' if verbose_kmsg else 'OFF'}, bootanim={'ON' if show_boot_anim else 'OFF'})"
             )
             boot_log_path = DATA_DIR / "last_emulator_boot.log"
-            recent_lines: deque[str] = deque(maxlen=80)
+            recent_lines: deque[str] = deque(maxlen=120)
             last_milestone = {"line": ""}
             fatal_err = {"msg": ""}
             fatal_event = threading.Event()
@@ -1194,7 +1270,16 @@ class PixelOSLauncherApp(ctk.CTk):
             def _drain_emu_output(proc: subprocess.Popen) -> None:
                 keywords = (
                     "fatal", "panic", "error", "warning |", "linux version",
-                    "first_stage", "init:", "adbd", "mounted", "androidboot", "zygote",
+                    "first_stage", "first stage", "second stage", "init:",
+                    "kernel command line", "freeing unused", "ueventd",
+                    "selinux", "apexd", "bootanim", "adbd", "mounted",
+                    "androidboot", "zygote", "el0_da", "el0_undef",
+                )
+                verbose_stream_markers = (
+                    "init:", "first stage", "first_stage", "second stage",
+                    "kernel command line", "freeing unused", "ueventd",
+                    "selinux", "apexd", "bootanim", "adbd", "zygote",
+                    "el0_da", "el0_undef", "attempted to kill init",
                 )
                 fatal_patterns = (
                     "pci bus not available",
@@ -1208,6 +1293,9 @@ class PixelOSLauncherApp(ctk.CTk):
                     "unable to handle kernel",
                     "oops - cfi",
                     "kernel panic",
+                    "attempted to kill init",
+                    "el0_da",
+                    "el0_undef",
                 )
                 panic_capture_left = 0
                 try:
@@ -1223,12 +1311,12 @@ class PixelOSLauncherApp(ctk.CTk):
                             recent_lines.append(line)
                             low = line.lower()
                             if any(p in low for p in panic_trigger_patterns):
-                                self._log(f"[QEMU] {line[:160]}")
+                                self._log(f"[QEMU] {line[:180]}")
                                 if panic_capture_left == 0:
                                     panic_capture_left = 40
                             elif panic_capture_left > 0:
                                 panic_capture_left -= 1
-                                self._log(f"[QEMU] {line[:160]}")
+                                self._log(f"[QEMU] {line[:180]}")
                                 if panic_capture_left == 0 and not fatal_event.is_set():
                                     fatal_err["msg"] = line[:220]
                                     fatal_event.set()
@@ -1238,12 +1326,15 @@ class PixelOSLauncherApp(ctk.CTk):
                                     fatal_event.set()
                             if any(k in low for k in keywords):
                                 last_milestone["line"] = line[:140]
+                                should_stream = any(k in low for k in ("fatal", "panic", "error", "first_stage", "adbd"))
+                                if verbose_kmsg and any(m in low for m in verbose_stream_markers):
+                                    should_stream = True
                                 if (
-                                    any(k in low for k in ("fatal", "panic", "error", "first_stage", "adbd"))
+                                    should_stream
                                     and panic_capture_left == 0
                                     and not any(p in low for p in panic_trigger_patterns)
                                 ):
-                                    self._log(f"[QEMU] {line[:160]}")
+                                    self._log(f"[QEMU] {line[:180]}")
                             if "kernel panic - not syncing" in low and not fatal_event.is_set():
                                 def _delayed_fatal(msg: str = line[:220]) -> None:
                                     time.sleep(0.8)
@@ -1263,10 +1354,17 @@ class PixelOSLauncherApp(ctk.CTk):
                     return
                 if fatal_event.is_set():
                     time.sleep(0.4)
-                    tail = " | ".join(list(recent_lines)[-10:])
+                    tail = " | ".join(list(recent_lines)[-12:])
+                    tail_low = (fatal_err["msg"] + " " + tail).lower()
                     hint = ""
-                    if use_ksu and ("panic" in fatal_err["msg"].lower() or "cfi" in tail.lower()):
-                        hint = " | Gợi ý: thử chuyển sang 'Boot Thường (Stock / No-KSU)', chọn 'Virt Tối Giản', hoặc rebuild với GKI 6.1 (auto-6.1-to-6.6)."
+                    if "attempted to kill init" in tail_low or "el0_da" in tail_low or "el0_undef" in tail_low:
+                        hint = (
+                            " | Gợi ý: init userspace crash (EL0). Hãy bật '-cpu max', thử hồ sơ "
+                            "'Ranchu Không PCI' / 'Virt Tối Giản', giữ SELinux Permissive, thử 'Boot Thường (Stock)', "
+                            "và dùng bản build API 37.0 (GKI 6.12) khớp ABI Android 17 của GSI."
+                        )
+                    elif use_ksu and ("panic" in tail_low or "cfi" in tail_low):
+                        hint = " | Gợi ý: thử chuyển sang 'Boot Thường (Stock / No-KSU)', chọn 'Ranchu Không PCI' hoặc 'Virt Tối Giản', hoặc rebuild với GKI khớp API GSI."
                     raise RuntimeError(f"QEMU lỗi khởi động: {fatal_err['msg']}{hint}")
                 if self.emulator_proc.poll() is not None:
                     tail = " | ".join(list(recent_lines)[-8:])
@@ -1456,13 +1554,15 @@ class PixelOSLauncherApp(ctk.CTk):
                 kill_process_tree(self.emulator_proc.pid)
         self.emulator_proc = None
 
-        if sys.platform == "win32" and is_process_running_windows("qemu-system-aarch64.exe"):
-            subprocess.run(
-                ["taskkill", "/F", "/IM", "qemu-system-aarch64.exe"],
-                creationflags=CREATE_NO_WINDOW,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
+        if sys.platform == "win32":
+            for exe_name in ("qemu-system-aarch64.exe", "qemu-system-aarch64-headless.exe"):
+                if is_process_running_windows(exe_name):
+                    subprocess.run(
+                        ["taskkill", "/F", "/IM", exe_name],
+                        creationflags=CREATE_NO_WINDOW,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
 
         self.boot_start_time = None
         self.ui_queue.put(("scrcpy_status", ("Scrcpy: Chưa kết nối", "#94A3B8")))
@@ -1757,7 +1857,11 @@ class PixelOSLauncherApp(ctk.CTk):
         return f"Dung lượng ảo hiện tại: {gb:.2f} GB{pending}"
 
     def _expand_userdata_10gb(self) -> None:
-        if self.vm_state != "idle" or is_process_running_windows("qemu-system-aarch64.exe"):
+        if (
+            self.vm_state != "idle"
+            or is_process_running_windows("qemu-system-aarch64.exe")
+            or is_process_running_windows("qemu-system-aarch64-headless.exe")
+        ):
             messagebox.showwarning(
                 "Máy ảo đang chạy",
                 "Vui lòng tắt hoàn toàn máy ảo trước khi mở rộng userdata.img!",

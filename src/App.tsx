@@ -15,8 +15,10 @@ import {
 import {
   ASSERTION_MATRIX,
   DEFAULT_PIPELINE_CONFIG,
+  EmulatorTrack,
   GkiPreference,
   GpuBackend,
+  MachineType,
   PipelineConfig,
   getAllGeneratedFiles,
 } from './generators/pipelineTemplates';
@@ -94,18 +96,18 @@ export default function App() {
     () => [
       {
         id: 1,
-        title: '01. Runner Cleanup & Emulator v32.1.15',
+        title: `01. Runner Cleanup & Emulator (${config.emulatorTrack})`,
         summary:
-          'Reclaims ~20 GB on ubuntu-latest, verifies HTTP 200 and bundles pinned Emulator v32.1.15 (ARM64 TCG), copies SwiftShader DLLs into QEMU dir, and downloads GSI + platform-tools.',
+          `Reclaims ~20 GB on ubuntu-latest, verifies HTTP 200 and resolves Emulator track ${config.emulatorTrack} (v37.3.10 -> v32.1.15 fallback), copies SwiftShader DLLs into QEMU dir, and downloads GSI + platform-tools.`,
         inputs: config.gsiUrl,
-        outputs: 'qemu/windows-x86_64/qemu-system-aarch64.exe (v32.1.15) · libEGL.dll · rom_data/kernel-ranchu',
+        outputs: `qemu/windows-x86_64/qemu-system-aarch64(-headless).exe (${config.emulatorTrack}) · libEGL.dll · rom_data/kernel-ranchu`,
         commands: [
-          'curl -sIL -o /dev/null -w "%{http_code}" https://dl.google.com/android/repository/emulator-windows_x64-10696886.zip',
+          'curl -sIL -o /dev/null -w "%{http_code}" https://dl.google.com/android/repository/emulator-windows_x64-16970787.zip',
           'aria2c -x 8 -s 8 --user-agent="Wget/1.21.4" "$GSI_URL"',
-          'python3 scripts/resolve_sdk.py --gki-preference ' + config.gkiPreference,
+          `python3 scripts/resolve_sdk.py --gki-preference ${config.gkiPreference} --emulator-track ${config.emulatorTrack}`,
         ],
         criticalGuard:
-          'Avoids v33-v37 TCG/ANGLE crashes; forces SwiftShader DLLs inside emulator/qemu/windows-x86_64/.',
+          'Forces SwiftShader DLLs inside emulator/qemu/windows-x86_64/ and verifies both Qt6 (v37+) and Qt5 (v32.x) DLL pairs.',
       },
       {
         id: 2,
@@ -126,7 +128,7 @@ export default function App() {
         id: 3,
         title: '03. Super/GPT Assembly & KernelSU LKM',
         summary:
-          'Patches vendor/ramdisk fstab.ranchu & ADB setup, builds GPT+AVB0(flags=3)+super system.img, extracts Linux KMI from kernel-ranchu, and patches ramdisk_ksu.img + KernelSU.apk.',
+          'Patches vendor/ramdisk fstab.ranchu & ADB setup, builds GPT+AVB0(flags=3)+super system.img, extracts ARM64 Linux KMI (6.12/6.6/6.1), and patches ramdisk_ksu.img + KernelSU.apk.',
         inputs: `GKI Policy: ${config.gkiPreference}`,
         outputs: 'rom_data/system.img (GPT+super) · ramdisk_stock.img · ramdisk_ksu.img',
         commands: [
@@ -135,22 +137,22 @@ export default function App() {
           'ksud boot-patch -b ramdisk_stock.img -m kernelsu.ko --kmi "$KMI" --ramdisk --out-name ramdisk_ksu.img',
         ],
         criticalGuard:
-          'Preserves both Stock & Rooted ramdisks with clean fstab.ranchu and lib/modules/virtio_blk.ko.',
+          'Excludes x86_64/riscv64 modules; preserves both Stock & Rooted ramdisks with clean fstab.ranchu and virtio_blk.ko.',
       },
       {
         id: 4,
         title: '04. Dynamic SDK, Direct QEMU & Fast 7z',
         summary:
-          'Writes API-matched SDK skeleton without VerifiedBootParams.textproto, invokes qemu-system-aarch64.exe directly with Qt/lib64 env (bypassing emulator.exe API>=28 check), and packs -mx=1 split 7z volumes.',
-        inputs: `${config.vmCores} Cores · ${config.memoryMb} MB · -gpu ${config.gpuBackend}`,
+          `Writes API-matched SDK skeleton without VerifiedBootParams.textproto, launches qemu-system-aarch64(-headless).exe with -machine type=${config.machineType}${config.cpuMax ? ' -cpu max' : ''}, verbose kmsg/init logging, and -mx=1 split 7z.`,
+        inputs: `${config.vmCores} Cores · ${config.memoryMb} MB · ${config.machineType} · -gpu ${config.gpuBackend}`,
         outputs: `Start_PixelOS17.bat + PixelOS_Launcher_Portable.zip + PixelOS17_Portable.7z.001+`,
         commands: [
-          'qemu-system-aarch64.exe -avd PixelOS17 -sysdir rom_data -encryption-key ... -gpu swiftshader_indirect -accel off -qemu -machine type=virt -no-reboot',
+          `qemu-system-aarch64-headless.exe -avd PixelOS17 -sysdir rom_data -gpu ${config.gpuBackend} -accel off -show-kernel${config.verboseKmsg ? ' -verbose' : ''}${config.selinuxPermissive ? ' -selinux permissive' : ''} -qemu -machine type=${config.machineType}${config.cpuMax ? ' -cpu max' : ''} -no-reboot`,
           `scrcpy.exe --video-codec=h264 --max-fps=60 --video-bit-rate=8M --render-driver=direct3d`,
           `7z a -t7z -mx=1 -mmt=on -v${config.splitVolumeMb}m PixelOS17_Portable.7z PixelOS17_Portable`,
         ],
         criticalGuard:
-          'Auto-triggers on push to main/master; verifies PE32+ binaries, Qt/lib64 DLLs, GPT+AVB0+super, absent AVB textproto, and every .7z.* part < 1.9 GB.',
+          'Auto-triggers on push to main/master; verifies PE32+ binaries, Qt5/Qt6 DLLs, GPT+AVB0+super, absent AVB textproto, and every .7z.* part < 1.9 GB.',
       },
     ],
     [config],
@@ -180,7 +182,7 @@ export default function App() {
     { phase: 'Purge Android SDK, .NET, GHC, Boost', delta: '+18.5 GB', freeAfter: '32.5 GB', note: 'Pre-build cleanup' },
     { phase: 'Download GSI (.gz) & extract raw', delta: '-10.2 GB', freeAfter: '22.3 GB', note: 'Before deleting .gz' },
     { phase: 'Delete .gz / sparse image after convert', delta: '+4.8 GB', freeAfter: '27.1 GB', note: 'Immediate rm -f' },
-    { phase: 'Emulator v32.1.15 + ADB + ARM64 GKI', delta: '-2.8 GB', freeAfter: '24.3 GB', note: 'ZIP deleted post-unzip' },
+    { phase: 'Emulator (v37/v32) + ADB + ARM64 GKI', delta: '-2.8 GB', freeAfter: '24.3 GB', note: 'ZIP deleted post-unzip' },
     { phase: '2 GB Sparse ext4 userdata.img', delta: '-0.03 GB', freeAfter: '24.2 GB', note: '~7.5GB extracted on NTFS' },
     { phase: 'Fast -mx=1 Split 7z (< 1.9 GB/part)', delta: '-3.6 GB', freeAfter: '20.6 GB', note: '~1 min archive step' },
   ];
@@ -340,7 +342,7 @@ export default function App() {
 
             <div>
               <label htmlFor="gki-policy" className="block text-xs font-medium text-slate-700 mb-1.5">
-                GKI Kernel & KernelSU Fallback
+                GKI Kernel &amp; KernelSU Fallback
               </label>
               <select
                 id="gki-policy"
@@ -350,11 +352,49 @@ export default function App() {
                 }
                 className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-600"
               >
-                <option value="auto-6.1-to-6.6">Auto: Android 14 (6.1) -&gt; 15 (6.6) (Recommended)</option>
-                <option value="auto-6.6-to-6.1">Auto: Android 15 (6.6) -&gt; 14 (6.1)</option>
+                <option value="auto-6.12-to-6.6-to-6.1">Auto: API 37 (6.12) -&gt; 6.6 -&gt; 6.1 (Recommended)</option>
+                <option value="6.12-only">Android 17 (API 37.0) GKI 6.12 only</option>
+                <option value="auto-6.6-to-6.1">Auto: Android 15/16 (6.6) -&gt; 14 (6.1)</option>
+                <option value="auto-6.1-to-6.6">Auto: Android 14 (6.1) -&gt; 15/16 (6.6)</option>
+                <option value="6.6-only">Android 15/16 GKI 6.6 only</option>
                 <option value="6.1-only">Android 14 GKI 6.1 only</option>
-                <option value="6.6-only">Android 15 GKI 6.6 only</option>
               </select>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label htmlFor="emu-track" className="block text-xs font-medium text-slate-700 mb-1.5">
+                  Emulator Track
+                </label>
+                <select
+                  id="emu-track"
+                  value={config.emulatorTrack}
+                  onChange={(e) =>
+                    setConfig((prev) => ({ ...prev, emulatorTrack: e.target.value as EmulatorTrack }))
+                  }
+                  className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs font-mono text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                >
+                  <option value="auto-37-to-32">Auto v37.3.10 -&gt; v32</option>
+                  <option value="v37.3.10">v37.3.10 (API 37)</option>
+                  <option value="v32.1.15">v32.1.15 (Legacy)</option>
+                </select>
+              </div>
+              <div>
+                <label htmlFor="machine-type" className="block text-xs font-medium text-slate-700 mb-1.5">
+                  QEMU Machine
+                </label>
+                <select
+                  id="machine-type"
+                  value={config.machineType}
+                  onChange={(e) =>
+                    setConfig((prev) => ({ ...prev, machineType: e.target.value as MachineType }))
+                  }
+                  className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs font-mono text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                >
+                  <option value="ranchu">ranchu (Non-PCI)</option>
+                  <option value="virt">virt (ARM Virt)</option>
+                </select>
+              </div>
             </div>
 
             <div className="grid grid-cols-2 gap-3">
@@ -447,6 +487,36 @@ export default function App() {
             </div>
 
             <div className="pt-2 border-t border-slate-200 space-y-2.5">
+              <label className="flex items-center justify-between gap-2 text-sm text-slate-700 cursor-pointer">
+                <span>ARM64 -cpu max (LSE/PAC/BTI)</span>
+                <input
+                  type="checkbox"
+                  checked={config.cpuMax}
+                  onChange={(e) => setConfig((prev) => ({ ...prev, cpuMax: e.target.checked }))}
+                  className="h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-600"
+                />
+              </label>
+
+              <label className="flex items-center justify-between gap-2 text-sm text-slate-700 cursor-pointer">
+                <span>Verbose kmsg &amp; init logs</span>
+                <input
+                  type="checkbox"
+                  checked={config.verboseKmsg}
+                  onChange={(e) => setConfig((prev) => ({ ...prev, verboseKmsg: e.target.checked }))}
+                  className="h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-600"
+                />
+              </label>
+
+              <label className="flex items-center justify-between gap-2 text-sm text-slate-700 cursor-pointer">
+                <span>SELinux permissive (GSI)</span>
+                <input
+                  type="checkbox"
+                  checked={config.selinuxPermissive}
+                  onChange={(e) => setConfig((prev) => ({ ...prev, selinuxPermissive: e.target.checked }))}
+                  className="h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-600"
+                />
+              </label>
+
               <label className="flex items-center justify-between gap-2 text-sm text-slate-700 cursor-pointer">
                 <span>QEMU TCG multi-thread</span>
                 <input
