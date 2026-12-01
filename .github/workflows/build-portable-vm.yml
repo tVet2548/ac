@@ -184,10 +184,13 @@ jobs:
             -e "s|__VM_MEMORY_MB__|$VM_MEMORY_MB|g" \
             -e "s|__GPU_BACKEND__|$GPU_BACKEND|g" \
             -e "s|__NO_ANIM_FLAGS__|-no-boot-anim|g" \
-            -e "s|__QEMU_TCG_FLAGS__|-qemu -machine type=ranchu -cpu max -accel tcg,thread=multi -no-reboot|g" \
+            -e "s|__QEMU_TCG_FLAGS__|-qemu -machine type=virt -cpu max -accel tcg,thread=multi -no-reboot|g" \
             -e "s|__ANIM_SCALE__|0.25|g" \
             portable/Start_PixelOS17.bat > "$PORTABLE_DIR/Start_PixelOS17.bat"
           unix2dos "$PORTABLE_DIR/Start_PixelOS17.bat" 2>/dev/null || sed -i 's/$/\r/' "$PORTABLE_DIR/Start_PixelOS17.bat"
+
+          cp "$PORTABLE_DIR/rom_data/encryptionkey.img" "$PORTABLE_DIR/avd/PixelOS17.avd/encryptionkey.img"
+          cp "$PORTABLE_DIR/rom_data/cache.img" "$PORTABLE_DIR/avd/PixelOS17.avd/cache.img"
 
           API_LEVEL=$(grep -E '^ro\.build\.version\.sdk=' "$PORTABLE_DIR/rom_data/build.prop" | head -n1 | cut -d= -f2 | tr -d '[:space:]')
           cat > "$PORTABLE_DIR/avd/PixelOS17.ini" << EOF
@@ -203,7 +206,8 @@ jobs:
           avd.ini.displayname=PixelOS 17 Portable
           avd.ini.encoding=UTF-8
           image.sysdir.1=rom_data/
-          disk.cachePartition=no
+          disk.cachePartition=yes
+          disk.cachePartition.size=64M
           disk.dataPartition.size=2048M
           fastboot.forceColdBoot=yes
           hw.accelerometer=yes

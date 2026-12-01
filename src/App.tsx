@@ -391,8 +391,8 @@ export default function App() {
                   }
                   className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs font-mono text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-600"
                 >
+                  <option value="virt">virt (Minimal PCI - Rec.)</option>
                   <option value="ranchu">ranchu (Non-PCI)</option>
-                  <option value="virt">virt (ARM Virt)</option>
                 </select>
               </div>
             </div>

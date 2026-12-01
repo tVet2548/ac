@@ -43,7 +43,7 @@ export const DEFAULT_PIPELINE_CONFIG: PipelineConfig = {
   gsiUrl: 'https://sourceforge.net/projects/oneos-mirror/files/images/OneOS_PixelOS17_POCOF7.img.gz/download',
   gkiPreference: 'auto-6.12-to-6.6-to-6.1',
   emulatorTrack: 'auto-37-to-32',
-  machineType: 'ranchu',
+  machineType: 'virt',
   vmCores: 4,
   memoryMb: 3072,
   gpuBackend: 'swiftshader_indirect',
@@ -170,16 +170,16 @@ export const ASSERTION_MATRIX: AssertionRule[] = [
   {
     id: 'sdk-avb-bypass',
     stage: 'Stage 4: Portable VM',
-    target: 'API-Matched SDK Skeleton & AVB Bypass',
-    check: 'Verify platforms/android-<api> (>=30), encryptionkey.img, rom_data/build.prop & NO VerifiedBootParams.textproto',
-    threshold: 'Guest API-matched SDK skeleton + disabled AVB0 (flags=3)',
+    target: 'API-Matched SDK, AVD Slot Parity & AVB Bypass',
+    check: 'Copy encryptionkey.img & 64M cache.img into avd/PixelOS17.avd/, enable disk.cachePartition=yes, omit VerifiedBootParams.textproto',
+    threshold: 'androidboot.boot_devices=a003600.virtio_mmio + disabled AVB0 (flags=3)',
     onFailure: 'verify_portable_bundle.sh exits 1',
   },
   {
     id: 'portable-paths',
     stage: 'Stage 4: Portable VM',
     target: 'Direct QEMU ARM64 Launch & Live EL0/Init Diagnostics',
-    check: 'Launch headless/windowed qemu-system-aarch64 with -cpu max, -machine type=ranchu/virt, -show-kernel -verbose, -selinux permissive, and panic capture',
+    check: 'Launch headless/windowed qemu-system-aarch64 with -cpu max, -machine type=virt, -show-kernel -verbose, -selinux permissive, and panic capture',
     threshold: 'All required ROM bundle files, Qt5/Qt6 DLLs & PE32+ binaries verified',
     onFailure: 'verify_portable_bundle.sh exits 1',
   },
@@ -407,6 +407,9 @@ jobs:
             portable/Start_PixelOS17.bat > "$PORTABLE_DIR/Start_PixelOS17.bat"
           unix2dos "$PORTABLE_DIR/Start_PixelOS17.bat" 2>/dev/null || sed -i 's/$/\\r/' "$PORTABLE_DIR/Start_PixelOS17.bat"
 
+          cp "$PORTABLE_DIR/rom_data/encryptionkey.img" "$PORTABLE_DIR/avd/PixelOS17.avd/encryptionkey.img"
+          cp "$PORTABLE_DIR/rom_data/cache.img" "$PORTABLE_DIR/avd/PixelOS17.avd/cache.img"
+
           API_LEVEL=$(grep -E '^ro\\.build\\.version\\.sdk=' "$PORTABLE_DIR/rom_data/build.prop" | head -n1 | cut -d= -f2 | tr -d '[:space:]')
           cat > "$PORTABLE_DIR/avd/PixelOS17.ini" << EOF
           avd.ini.encoding=UTF-8
@@ -421,7 +424,8 @@ jobs:
           avd.ini.displayname=PixelOS 17 Portable
           avd.ini.encoding=UTF-8
           image.sysdir.1=rom_data/
-          disk.cachePartition=no
+          disk.cachePartition=yes
+          disk.cachePartition.size=64M
           disk.dataPartition.size=2048M
           fastboot.forceColdBoot=yes
           hw.accelerometer=yes
@@ -504,10 +508,14 @@ export function generateStartBatch(config: PipelineConfig): string {
     '-show-kernel',
     ...(config.verboseKmsg ? ['-verbose'] : []),
     ...(config.selinuxPermissive ? ['-selinux', 'permissive'] : []),
-    ...(config.machineType === 'ranchu' ? ['-no-audio'] : []),
+    '-no-audio',
     '-no-window',
     ...(noAnimFlag ? [noAnimFlag] : []),
   ].join(' ');
+  const featureFlags =
+    config.machineType === 'ranchu'
+      ? '-WindowsHypervisorPlatform,-Vulkan,-VirtioSndCard,-VirtconsoleLogcat,-VirtioWifi,-VirtioVsockPipe,-VirtioInput,-VirtioGpuNativeSync,-VirtioMouse,-VirtioTablet,-VirtioDualModeMouse'
+      : '-WindowsHypervisorPlatform,-Vulkan,-VirtioSndCard,-VirtioWifi,-VirtioVsockPipe,-VirtioInput';
   const postBootSpawn = config.autoInstallKsu
     ? `    start "" /b cmd /c ""%~f0" --post-boot"`
     : '';
@@ -610,8 +618,19 @@ if exist "%ADB_EXE%" (
 ${postBootSpawn}
 )
 
+:: Sync encryptionkey.img and cache.img into AVD folder so avdInfo_getDevicePath computes androidboot.boot_devices=a003600.virtio_mmio
+if exist "%ROM_DIR%\\encryptionkey.img" if not exist "%ANDROID_AVD_HOME%\\PixelOS17.avd\\encryptionkey.img" copy /Y "%ROM_DIR%\\encryptionkey.img" "%ANDROID_AVD_HOME%\\PixelOS17.avd\\encryptionkey.img" >nul 2>&1
+if exist "%ROM_DIR%\\cache.img" if not exist "%ANDROID_AVD_HOME%\\PixelOS17.avd\\cache.img" copy /Y "%ROM_DIR%\\cache.img" "%ANDROID_AVD_HOME%\\PixelOS17.avd\\cache.img" >nul 2>&1
+
 set ENC_ARG=
-if exist "%ROM_DIR%\\encryptionkey.img" set ENC_ARG=-encryption-key "%ROM_DIR%\\encryptionkey.img"
+if exist "%ANDROID_AVD_HOME%\\PixelOS17.avd\\encryptionkey.img" (
+    set "ENC_ARG=-encryption-key "%ANDROID_AVD_HOME%\\PixelOS17.avd\\encryptionkey.img""
+) else if exist "%ROM_DIR%\\encryptionkey.img" (
+    set "ENC_ARG=-encryption-key "%ROM_DIR%\\encryptionkey.img""
+)
+
+set CACHE_ARG=-no-cache
+if exist "%ANDROID_AVD_HOME%\\PixelOS17.avd\\cache.img" set "CACHE_ARG=-cache "%ANDROID_AVD_HOME%\\PixelOS17.avd\\cache.img""
 
 "%QEMU_EXE%" ^
   -avd PixelOS17 ^
@@ -622,12 +641,12 @@ if exist "%ROM_DIR%\\encryptionkey.img" set ENC_ARG=-encryption-key "%ROM_DIR%\\
   -vendor "%ROM_DIR%\\vendor.img" ^
   %ENC_ARG% ^
   -data "%ROM_DIR%\\userdata.img" ^
-  -no-cache ^
+  %CACHE_ARG% ^
   -cores ${config.vmCores} ^
   -memory ${config.memoryMb} ^
   -gpu ${config.gpuBackend} ^
   -accel off ^
-  -feature -WindowsHypervisorPlatform,-Vulkan ^
+  -feature ${featureFlags} ^
   -no-snapshot -no-snapshot-save -no-snapshot-load ^
   ${extraEmuFlags} ^
   ${qemuFlag}

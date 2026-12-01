@@ -34,9 +34,12 @@ REQUIRED_FILES=(
   "$PORTABLE_DIR/rom_data/system.img"
   "$PORTABLE_DIR/rom_data/vendor.img"
   "$PORTABLE_DIR/rom_data/userdata.img"
+  "$PORTABLE_DIR/rom_data/cache.img"
   "$PORTABLE_DIR/tools/apk/KernelSU.apk"
   "$PORTABLE_DIR/avd/PixelOS17.ini"
   "$PORTABLE_DIR/avd/PixelOS17.avd/config.ini"
+  "$PORTABLE_DIR/avd/PixelOS17.avd/encryptionkey.img"
+  "$PORTABLE_DIR/avd/PixelOS17.avd/cache.img"
 )
 
 for f in "${REQUIRED_FILES[@]}"; do
@@ -68,6 +71,11 @@ fi
 
 if grep -qE '^[[:space:]]+' "$PORTABLE_DIR/avd/PixelOS17.avd/config.ini"; then
   echo "ASSERTION FAILED: avd/PixelOS17.avd/config.ini contains leading whitespace!"
+  exit 1
+fi
+
+if ! grep -q '^disk\.cachePartition=yes$' "$PORTABLE_DIR/avd/PixelOS17.avd/config.ini"; then
+  echo "ASSERTION FAILED: avd/PixelOS17.avd/config.ini must enable disk.cachePartition=yes"
   exit 1
 fi
 

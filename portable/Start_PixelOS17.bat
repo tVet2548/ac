@@ -91,8 +91,19 @@ if exist "%ADB_EXE%" (
     start "" /b cmd /c ""%~f0" --post-boot"
 )
 
+:: Sync encryptionkey.img and cache.img into AVD folder so avdInfo_getDevicePath computes androidboot.boot_devices=a003600.virtio_mmio
+if exist "%ROM_DIR%\encryptionkey.img" if not exist "%ANDROID_AVD_HOME%\PixelOS17.avd\encryptionkey.img" copy /Y "%ROM_DIR%\encryptionkey.img" "%ANDROID_AVD_HOME%\PixelOS17.avd\encryptionkey.img" >nul 2>&1
+if exist "%ROM_DIR%\cache.img" if not exist "%ANDROID_AVD_HOME%\PixelOS17.avd\cache.img" copy /Y "%ROM_DIR%\cache.img" "%ANDROID_AVD_HOME%\PixelOS17.avd\cache.img" >nul 2>&1
+
 set ENC_ARG=
-if exist "%ROM_DIR%\encryptionkey.img" set ENC_ARG=-encryption-key "%ROM_DIR%\encryptionkey.img"
+if exist "%ANDROID_AVD_HOME%\PixelOS17.avd\encryptionkey.img" (
+    set "ENC_ARG=-encryption-key "%ANDROID_AVD_HOME%\PixelOS17.avd\encryptionkey.img""
+) else if exist "%ROM_DIR%\encryptionkey.img" (
+    set "ENC_ARG=-encryption-key "%ROM_DIR%\encryptionkey.img""
+)
+
+set CACHE_ARG=-no-cache
+if exist "%ANDROID_AVD_HOME%\PixelOS17.avd\cache.img" set "CACHE_ARG=-cache "%ANDROID_AVD_HOME%\PixelOS17.avd\cache.img""
 
 "%QEMU_EXE%" ^
   -avd PixelOS17 ^
@@ -103,12 +114,12 @@ if exist "%ROM_DIR%\encryptionkey.img" set ENC_ARG=-encryption-key "%ROM_DIR%\en
   -vendor "%ROM_DIR%\vendor.img" ^
   %ENC_ARG% ^
   -data "%ROM_DIR%\userdata.img" ^
-  -no-cache ^
+  %CACHE_ARG% ^
   -cores __VM_CORES__ ^
   -memory __VM_MEMORY_MB__ ^
   -gpu __GPU_BACKEND__ ^
   -accel off ^
-  -feature -WindowsHypervisorPlatform,-Vulkan ^
+  -feature -WindowsHypervisorPlatform,-Vulkan,-VirtioSndCard,-VirtioWifi,-VirtioVsockPipe,-VirtioInput ^
   -no-snapshot -no-snapshot-save -no-snapshot-load ^
   -show-kernel -verbose -selinux permissive -no-audio -no-window ^
   __NO_ANIM_FLAGS__ ^

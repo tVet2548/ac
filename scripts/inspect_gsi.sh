@@ -72,3 +72,11 @@ mkfs.ext4 -F -b 4096 -O encrypt,quota -L data "$USERDATA_IMG" >/dev/null
 PHYS_BLOCKS=$(stat -c%b "$USERDATA_IMG")
 VIRT_SIZE=$(stat -c%s "$USERDATA_IMG")
 echo "userdata.img created: virtual=$VIRT_SIZE bytes, physical_512b_blocks=$PHYS_BLOCKS"
+
+# Create 64MB sparse ext4 cache.img (setup_drives always attaches cache at virtio_mmio slot[3])
+CACHE_IMG="$SYSIMG_OUT/cache.img"
+echo "Creating 64MB sparse ext4 cache.img..."
+rm -f "$CACHE_IMG"
+truncate -s 64M "$CACHE_IMG"
+mkfs.ext4 -F -b 4096 -L cache "$CACHE_IMG" >/dev/null
+echo "cache.img created: virtual=$(stat -c%s "$CACHE_IMG") bytes"
